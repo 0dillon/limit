@@ -1,0 +1,384 @@
+/* Hallmark · shape: app screen · genre: retro-brutalist · theme: custom · v4.0.0
+ * critique: 1984 workstation window chrome + pinstripe titlebars, chunky 2px hardware bevels, amber/phosphor CRT scanline screens, Silkscreen pixel displays + Space Mono + IBM Plex Sans
+ */
+
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --rb-radius: 0px;
+  --rb-r-xs: 0px;
+  --rb-r-sm: 0px;
+  --rb-r-md: 0px;
+  --rb-r-lg: 0px;
+  --rb-r-xl: 0px;
+  --rb-r-2xl: 0px;
+  --rb-r-3xl: 0px;
+  --rb-r-4xl: 0px;
+  --rb-r-5xl: 0px;
+  --rb-r-6xl: 0px;
+  --rb-r-full: 0px;
+
+  --color-bg: #d4cdbd;
+  --color-tray: #c2baa8;
+  --color-well: #cfc7b5;
+  --color-tile: #ede8dc;
+  --color-ink: #151412;
+  --color-ink-muted: #4b463e;
+  --color-ink-subtle: #6b6458;
+  --color-dither-dot: rgba(21, 20, 18, 0.085);
+  --color-stripe-ink: rgba(21, 20, 18, 0.72);
+
+  --color-bevel-light: #faf7f0;
+  --color-bevel-dark: #7d7567;
+
+  --color-crt: #111310;
+  --color-crt-scanline: rgba(255, 255, 255, 0.045);
+  --color-crt-text: #ebe4d4;
+  --color-crt-muted: #9f9784;
+  --color-crt-border: rgba(235, 228, 212, 0.24);
+  --color-crt-well: rgba(0, 0, 0, 0.4);
+  --color-crt-glow: rgba(242, 174, 46, 0.42);
+  --color-amber: #f2ae2e;
+  --color-amber-soft: #e5d2a4;
+  --color-amber-border: rgba(242, 174, 46, 0.58);
+  --color-amber-bg: rgba(242, 174, 46, 0.14);
+  --color-crt-green: #64e37a;
+
+  --rb-accent: #b83214;
+  --rb-accent-hover: #96270e;
+  --rb-accent-fg: #faf7f0;
+
+  --color-ok: #1d6438;
+  --color-ok-fg: #faf7f0;
+  --color-ok-soft: #cbe0cf;
+
+  --color-danger: #a61d14;
+  --color-danger-hover: #87160f;
+  --color-danger-fg: #faf7f0;
+  --color-danger-soft: #e9cbc6;
+
+  --color-backdrop: rgba(17, 18, 15, 0.8);
+  --color-focus: #b83214;
+
+  --shadow-hardware: inset 2px 2px 0 var(--color-bevel-light), inset -2px -2px 0 var(--color-bevel-dark);
+  --shadow-key: inset 2px 2px 0 var(--color-bevel-light), inset -2px -2px 0 var(--color-bevel-dark), 0 2px 0 var(--color-ink);
+  --shadow-key-primary: inset 2px 2px 0 rgba(255, 255, 255, 0.26), inset -2px -2px 0 rgba(0, 0, 0, 0.36), 0 2px 0 var(--color-ink);
+  --shadow-crt: inset 0 0 18px rgba(0, 0, 0, 0.85), inset 2px 2px 0 rgba(0, 0, 0, 0.7), inset -1px -1px 0 rgba(235, 228, 212, 0.14);
+  --shadow-recessed: inset 2px 2px 0 var(--color-bevel-dark), inset -2px -2px 0 var(--color-bevel-light);
+
+  --font-sans: var(--font-plex), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-space-mono), ui-monospace, monospace;
+  --font-pixel: var(--font-silkscreen), ui-monospace, monospace;
+}
+
+@theme inline {
+  --color-canvas: var(--color-bg);
+  --color-tray: var(--color-tray);
+  --color-well: var(--color-well);
+  --color-tile: var(--color-tile);
+  --color-ink: var(--color-ink);
+  --color-muted: var(--color-ink-muted);
+  --color-mint: var(--rb-accent);
+  --color-mustard: var(--color-amber);
+  --color-crt: var(--color-crt);
+  --color-amber: var(--color-amber);
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    background-color: var(--color-bg);
+    background-image:
+      linear-gradient(45deg, var(--color-dither-dot) 25%, transparent 25%),
+      linear-gradient(-45deg, var(--color-dither-dot) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, var(--color-dither-dot) 75%),
+      linear-gradient(-45deg, transparent 75%, var(--color-dither-dot) 75%);
+    background-size: 4px 4px;
+    background-position: 0 0, 0 2px, 2px -2px, -2px 0;
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.48;
+    overflow-x: clip;
+    scrollbar-color: var(--color-ink) var(--color-tray);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background: var(--color-ink);
+    color: var(--color-amber);
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  a:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.pixel {
+  font-family: var(--font-pixel);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Vintage cartographic map treatment */
+.leaflet-tile-pane {
+  filter: grayscale(68%) sepia(28%) contrast(112%);
+}
+
+.leaflet-container {
+  background: var(--color-tray);
+  font-family: var(--font-sans);
+}
+
+.leaflet-control-zoom a {
+  background-color: var(--color-tile) !important;
+  color: var(--color-ink) !important;
+  border: 2px solid var(--color-ink) !important;
+  border-radius: 0 !important;
+  box-shadow: var(--shadow-hardware) !important;
+  font-weight: 700 !important;
+}
+
+.map-canvas {
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+}
+
+@layer components {
+  .retro-chassis {
+    background: var(--color-tray);
+    border: 2px solid var(--color-ink);
+    box-shadow: var(--shadow-hardware);
+  }
+
+  .retro-panel {
+    background: var(--color-tile);
+    border: 2px solid var(--color-ink);
+    box-shadow: var(--shadow-hardware);
+  }
+
+  .retro-well {
+    background: var(--color-well);
+    border: 2px solid var(--color-ink);
+    box-shadow: var(--shadow-recessed);
+  }
+
+  .retro-stripe-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+    border-bottom: 2px solid var(--color-ink);
+    background-color: var(--color-tray);
+    background-image: repeating-linear-gradient(
+      0deg,
+      transparent 0px,
+      transparent 2px,
+      var(--color-stripe-ink) 2px,
+      var(--color-stripe-ink) 3px
+    );
+  }
+
+  .retro-stripe-plate {
+    background: var(--color-tile);
+    border: 1px solid var(--color-ink);
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--color-ink);
+    white-space: nowrap;
+  }
+
+  .retro-rivet {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+    border: 2px solid var(--color-ink);
+    background: var(--color-tile);
+    box-shadow: inset 1px 1px 0 var(--color-bevel-light), inset -1px -1px 0 var(--color-bevel-dark);
+  }
+
+  .crt-screen {
+    background-color: var(--color-crt);
+    background-image: repeating-linear-gradient(
+      0deg,
+      var(--color-crt-scanline) 0px,
+      var(--color-crt-scanline) 1px,
+      transparent 1px,
+      transparent 3px
+    );
+    color: var(--color-crt-text);
+    border: 2px solid var(--color-ink);
+    box-shadow: var(--shadow-crt);
+  }
+
+  .crt-amber {
+    color: var(--color-amber);
+    text-shadow: 0 0 8px var(--color-crt-glow);
+  }
+
+  .crt-green {
+    color: var(--color-crt-green);
+  }
+
+  .crt-muted {
+    color: var(--color-crt-muted);
+  }
+
+  .retro-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border: 2px solid var(--color-ink);
+    background: var(--color-well);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--color-ink);
+  }
+
+  .retro-tag-amber {
+    background: var(--color-amber-soft);
+    color: var(--color-ink);
+  }
+
+  .retro-tag-ok {
+    background: var(--color-ok-soft);
+    color: var(--color-ink);
+  }
+
+  .retro-tag-danger {
+    background: var(--color-danger-soft);
+    color: var(--color-danger);
+  }
+
+  .retro-led {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border: 1px solid var(--color-ink);
+    background: var(--color-tray);
+  }
+
+  .retro-led-ok {
+    background: var(--color-crt-green);
+  }
+
+  .retro-led-amber {
+    background: var(--color-amber);
+  }
+
+  .retro-led-danger {
+    background: var(--color-danger);
+  }
+
+  .ui-input {
+    width: 100%;
+    min-height: 42px;
+    padding: 8px 12px;
+    border: 2px solid var(--color-ink);
+    background: var(--color-bevel-light);
+    color: var(--color-ink);
+    font-size: 14px;
+    font-weight: 500;
+    box-shadow: var(--shadow-recessed);
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .ui-input::placeholder {
+    color: var(--color-ink-subtle);
+  }
+
+  .ui-input:focus {
+    outline: none;
+    background: var(--color-tile);
+    border-color: var(--color-focus);
+  }
+
+  .ui-input:disabled {
+    background: var(--color-tray);
+    opacity: 0.75;
+    cursor: not-allowed;
+  }
+
+  .ui-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 38px;
+    padding: 0 16px;
+    border: 2px solid var(--color-ink);
+    background: var(--color-tray);
+    color: var(--color-ink);
+    font-size: 13.5px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    text-decoration: none;
+    box-shadow: var(--shadow-key);
+    transition: transform 70ms ease, box-shadow 70ms ease, background-color 120ms ease;
+  }
+
+  .ui-btn:hover:not(:disabled) {
+    background: var(--color-tile);
+  }
+
+  .ui-btn:active:not(:disabled) {
+    transform: translateY(2px);
+    box-shadow: var(--shadow-recessed);
+  }
+
+  .ui-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .ui-btn-primary {
+    background: var(--rb-accent);
+    color: var(--rb-accent-fg);
+    border: 2px solid var(--color-ink);
+    box-shadow: var(--shadow-key-primary);
+  }
+
+  .ui-btn-primary:hover:not(:disabled) {
+    background: var(--rb-accent-hover);
+  }
+
+  .ui-btn-danger {
+    color: var(--color-danger);
+    border-color: var(--color-danger);
+  }
+
+  .ui-btn-danger:hover:not(:disabled) {
+    background: var(--color-danger);
+    color: var(--color-danger-fg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-btn,
+  .ui-input {
+    transition: none;
+  }
+}
