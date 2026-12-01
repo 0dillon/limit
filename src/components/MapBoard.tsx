@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import type { BannedZone, GeoPoint, ProximityResult } from '@/types/location';
 import { formatDistance } from '@/lib/geo';
@@ -28,9 +28,11 @@ export default function MapBoard({
   onMapClick,
   onCenterChange
 }: MapBoardProps) {
+  const [mapStyle, setMapStyle] = useState<'streets' | 'satellite'>('streets');
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerRef = useRef<L.LayerGroup | null>(null);
+  const tilesRef = useRef<L.LayerGroup | null>(null);
   const onClickRef = useRef(onMapClick);
   const onCenterRef = useRef(onCenterChange);
   onClickRef.current = onMapClick;
@@ -41,16 +43,13 @@ export default function MapBoard({
 
     const map = L.map(containerRef.current, {
       center: [userPosition.lat, userPosition.lng],
-      zoom: 15,
+      zoom: 16,
+      maxZoom: 19,
       zoomControl: true
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap contributors',
-      maxZoom: 19
-    }).addTo(map);
-
-    const group = L.layerGroup().addTo(map);
+    const tileGroup = L.layerGroup().addTo(map);
+    const markerGroup = L.layerGroup().addTo(map);
     map.on('click', (event: L.LeafletMouseEvent) => {
       onClickRef.current({ lat: event.latlng.lat, lng: event.latlng.lng });
     });
@@ -60,14 +59,45 @@ export default function MapBoard({
     });
 
     mapRef.current = map;
-    layerRef.current = group;
+    tilesRef.current = tileGroup;
+    layerRef.current = markerGroup;
 
     return () => {
       map.remove();
       mapRef.current = null;
+      tilesRef.current = null;
       layerRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const tileGroup = tilesRef.current;
+    if (!tileGroup) return;
+    tileGroup.clearLayers();
+
+    if (mapStyle === 'satellite') {
+      L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        {
+          attribution: '&copy; Esri',
+          maxZoom: 19
+        }
+      ).addTo(tileGroup);
+      L.tileLayer(
+        'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+        { maxZoom: 19 }
+      ).addTo(tileGroup);
+      L.tileLayer(
+        'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+        { maxZoom: 19 }
+      ).addTo(tileGroup);
+    } else {
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap contributors',
+        maxZoom: 19
+      }).addTo(tileGroup);
+    }
+  }, [mapStyle]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -78,7 +108,7 @@ export default function MapBoard({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !focusPoint) return;
-    map.flyTo([focusPoint.lat, focusPoint.lng], Math.max(map.getZoom(), 15), { duration: 0.5 });
+    map.flyTo([focusPoint.lat, focusPoint.lng], Math.max(map.getZoom(), 17), { duration: 0.45 });
   }, [focusPoint]);
 
   useEffect(() => {
@@ -129,11 +159,14 @@ export default function MapBoard({
 
         const zonePin = L.divIcon({
           className: 'limit-zone-pin',
-          html: `<div style="width:14px;height:14px;border-radius:999px;background:${color};border:2px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.45);"></div>`,
+          html: `<div style="width:14px;height:14px;border-radius:999px;background:${color};border:2px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.5);"></div>`,
           iconSize: [14, 14],
           iconAnchor: [7, 7]
         });
-        L.marker([point.lat, point.lng], { icon: zonePin }).bindPopup(popupLabel).addTo(group);
+        L.marker([point.lat, point.lng], { icon: zonePin })
+          .bindTooltip(point.name, { direction: 'top', offset: [0, -8] })
+          .bindPopup(popupLabel)
+          .addTo(group);
       }
     }
 
@@ -158,7 +191,31 @@ export default function MapBoard({
       .addTo(group);
   }, [zones, results, warningBufferMeters, draftPoint, userPosition]);
 
-  return <div ref={containerRef} className="map-canvas" aria-label="Banned locations map" />;
+  return (
+    <div className="relative h-full w-full">
+      <div className="absolute right-3 top-3 z-[500] inline-flex border-2 border-ink bg-tile [box-shadow:var(--shadow-hardware)]">
+        <button
+          type="button"
+          onClick={() => setMapStyle('streets')}
+          className={`px-2.5 py-1 text-xs font-bold ${
+            mapStyle === 'streets' ? 'bg-ink crt-amber' : 'bg-tile text-ink hover:bg-well'
+          }`}
+        >
+          Streets
+        </button>
+        <button
+          type="button"
+          onClick={() => setMapStyle('satellite')}
+          className={`border-l-2 border-ink px-2.5 py-1 text-xs font-bold ${
+            mapStyle === 'satellite' ? 'bg-ink crt-amber' : 'bg-tile text-ink hover:bg-well'
+          }`}
+        >
+          Satellite
+        </button>
+      </div>
+      <div ref={containerRef} className="map-canvas" aria-label="Banned locations map" />
+    </div>
+  );
 }
 
 function escapeHtml(value: string): string {

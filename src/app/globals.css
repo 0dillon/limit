@@ -138,9 +138,9 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Vintage cartographic map treatment */
+/* High-clarity street & satellite map treatment */
 .leaflet-tile-pane {
-  filter: grayscale(68%) sepia(28%) contrast(112%);
+  filter: contrast(104%) saturate(108%);
 }
 
 .leaflet-container {

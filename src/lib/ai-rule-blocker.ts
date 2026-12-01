@@ -103,8 +103,11 @@ function extractReason(prompt: string): { core: string; reason?: string } {
 function cleanTargetPhrase(core: string): string {
   return core
     .replace(/^(please\s+)?(block|ban|stop me from going to|keep me out of|avoid|watch)\s+/i, '')
-    .replace(/^(all|every|any)\s+(of\s+)?(the\s+)?/i, '')
-    .replace(/\b(near me|around me|closest to me|nearest to me|nearby|in this area|everywhere)\b/gi, '')
+    .replace(/^(all|every|any|the\s+nearest|the\s+closest|nearest|closest)\s+(of\s+)?(the\s+)?/i, '')
+    .replace(
+      /\b(close to me|close by|next to me|near me|around me|closest to me|nearest to me|around here|near here|in my area|in this area|by me|nearby|everywhere)\b/gi,
+      ''
+    )
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -181,7 +184,7 @@ export async function parseRuleWithAI(prompt: string): Promise<ParsedAiRule> {
     '{"ruleType":"category"|"place","name":string,"ruleQuery":string,"osmTags":[{"key":string,"value":string}],"brandTerms":string[],"areaHint":string|null,"reason":string|null,"radiusMeters":number}',
     'Guidelines:',
     '- "block all fast food restaurants", "avoid bars", "block every chicken republic", "stay away from betting shops" => ruleType "category" (ONE single rule watching all matching locations).',
-    '- A specific store/brand WITHOUT "all"/"every" (e.g. "block justrite", "block kfc", "stop me entering shoprite") => ruleType "place", clean brand name (e.g. "Justrite"), and include common OpenStreetMap spacing/naming variants in brandTerms (e.g. ["Justrite", "Just Rite", "Justrite Superstore"]). Leave areaHint null so the app selects the closest branch to the user.',
+    '- A specific store/brand WITHOUT "all"/"every" (e.g. "block justrite", "chicken republic close to me", "block kfc near me") => ruleType "place", strip "close to me"/"near me" from name and brandTerms (so name="Chicken Republic", brandTerms=["Chicken Republic"]), and set areaHint=null so the app selects the closest branch.',
     '- Set areaHint ONLY if the user explicitly wrote a street, neighborhood, or city (e.g. "Ikeja", "Lekki", "Victoria Island", "Abule Egba"). Otherwise null.',
     '- Set osmTags appropriately (e.g. fast food => [{"key":"amenity","value":"fast_food"}]; bars => [{"key":"amenity","value":"bar"},{"key":"amenity","value":"pub"},{"key":"amenity","value":"nightclub"}]; supermarkets/Justrite/Shoprite => [{"key":"shop","value":"supermarket"}]).',
     '- Keep radiusMeters tight (35 to 60 meters, e.g. 40 for a restaurant/shop/bar, 55 for a mall/supermarket) so it only fires when the user is actually arriving right outside or inside, unless the user specifies another distance.',
@@ -197,7 +200,7 @@ export async function parseRuleWithAI(prompt: string): Promise<ParsedAiRule> {
           `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${encodeURIComponent(geminiKey)}`,
           {
             method: 'POST',
-            signal: AbortSignal.timeout(8000),
+            signal: AbortSignal.timeout(7500),
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               contents: [
@@ -297,14 +300,23 @@ function mergeAiJson(
           .slice(0, 6)
       : fallback.osmQueries;
 
-    const brandTerms = Array.isArray(parsed.brandTerms)
-      ? parsed.brandTerms.filter((b): b is string => typeof b === 'string' && b.trim().length > 0).slice(0, 5)
-      : fallback.brandTerms;
+    const brandTerms = (
+      Array.isArray(parsed.brandTerms)
+        ? parsed.brandTerms
+            .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
+            .map((b) => cleanTargetPhrase(b) || b.trim())
+            .filter(Boolean)
+            .slice(0, 5)
+        : fallback.brandTerms
+    );
+
+    const cleanedName = cleanTargetPhrase(parsed.name || fallback.name) || parsed.name || fallback.name;
+    const cleanedQuery = cleanTargetPhrase(parsed.ruleQuery || fallback.ruleQuery) || parsed.ruleQuery || fallback.ruleQuery;
 
     return {
       ruleType: parsed.ruleType === 'category' ? 'category' : 'place',
-      name: (parsed.name || fallback.name).trim().slice(0, 120),
-      ruleQuery: (parsed.ruleQuery || fallback.ruleQuery).trim().slice(0, 120),
+      name: cleanedName.trim().slice(0, 120),
+      ruleQuery: cleanedQuery.trim().slice(0, 120),
       osmQueries: osmQueries.length > 0 ? osmQueries : fallback.osmQueries,
       brandTerms: brandTerms.length > 0 ? brandTerms : fallback.brandTerms,
       areaHint:
@@ -576,11 +588,45 @@ export async function resolveMatchingPlaces(
       }
     }
 
-    // Fallback to wider Nominatim only if still empty (still strictly filtered <= 80km!)
+    // Supplement/fallback via wider Nominatim + city-scoped query (still strictly <= 80km!)
     if (candidates.length === 0) {
-      const nomWideList = await Promise.all(searchTerms.map((t) => queryNominatim(t, center, null, 15)));
+      let cityName = '';
+      try {
+        const rev = await fetch(
+          `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=10&lat=${center.lat}&lon=${center.lng}`,
+          {
+            signal: AbortSignal.timeout(3500),
+            headers: { 'User-Agent': 'LimitAccountabilityApp/1.0' }
+          }
+        );
+        if (rev.ok) {
+          const rJson = (await rev.json()) as {
+            address?: { city?: string; state?: string; town?: string; county?: string };
+          };
+          cityName =
+            rJson.address?.city ||
+            rJson.address?.state ||
+            rJson.address?.town ||
+            rJson.address?.county ||
+            '';
+        }
+      } catch {
+        // Optional
+      }
+
+      const wideQueries = cityName
+        ? searchTerms.flatMap((t) => [`${t} ${cityName}`, t])
+        : searchTerms;
+      const nomWideList = await Promise.all(
+        wideQueries.slice(0, 4).map((t) => queryNominatim(t, center, null, 15))
+      );
       for (const hits of nomWideList) {
         for (const hit of hits) {
+          if (brandMatchers.length > 0) {
+            const normalized = `${hit.name} ${hit.address}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const matched = brandMatchers.some((b) => normalized.includes(b.replace(/[^a-z0-9]/g, '')));
+            if (!matched) continue;
+          }
           pushCandidate(hit);
         }
       }

@@ -19,6 +19,13 @@ test('parseRuleDeterministically extracts reason after because', () => {
   assert.equal(parsed.reason, 'I am staying sober this month');
 });
 
+test('parseRuleDeterministically strips "close to me" and keeps brand clean', () => {
+  const parsed = parseRuleDeterministically('Chicken Republic Close To Me');
+  assert.equal(parsed.ruleType, 'place');
+  assert.equal(parsed.name, 'Chicken Republic');
+  assert.deepEqual(parsed.brandTerms, ['Chicken Republic']);
+});
+
 test('parseRuleDeterministically keeps a single specific place as a place rule', () => {
   const parsed = parseRuleDeterministically('block Chicken Republic Adeola Odeku');
   assert.equal(parsed.ruleType, 'place');
