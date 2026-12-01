@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseRuleDeterministically } from './ai-rule-blocker.ts';
+
+test('parseRuleDeterministically turns "block all fast food resturants" into one category rule', () => {
+  const parsed = parseRuleDeterministically('block all fast food resturants');
+  assert.equal(parsed.ruleType, 'category');
+  assert.equal(parsed.name, 'Fast food restaurants');
+  assert.deepEqual(parsed.osmQueries, [{ key: 'amenity', value: 'fast_food' }]);
+  assert.ok(parsed.radiusMeters >= 25 && parsed.radiusMeters <= 60);
+});
+
+test('parseRuleDeterministically extracts reason after because', () => {
+  const parsed = parseRuleDeterministically(
+    'block all bars near me because I am staying sober this month'
+  );
+  assert.equal(parsed.ruleType, 'category');
+  assert.equal(parsed.name, 'Bars and clubs');
+  assert.equal(parsed.reason, 'I am staying sober this month');
+});
+
+test('parseRuleDeterministically keeps a single specific place as a place rule', () => {
+  const parsed = parseRuleDeterministically('block Chicken Republic Adeola Odeku');
+  assert.equal(parsed.ruleType, 'place');
+  assert.equal(parsed.name, 'Chicken Republic Adeola Odeku');
+});
