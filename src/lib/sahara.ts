@@ -1,0 +1,92 @@
+import 'server-only';
+
+const SAHARA_TTS_URL = 'https://infer.voice.intron.io/tts/v1/generate';
+const GENERATE_TIMEOUT_MS = 35_000;
+const DOWNLOAD_TIMEOUT_MS = 20_000;
+const CACHE_LIMIT = 250;
+
+const wavCache = new Map<string, Buffer>();
+
+export type SaharaOptions = {
+  accent?: string;
+  gender?: 'female' | 'male';
+};
+
+async function synthesizeOnce(key: string, text: string, accent: string, gender: string): Promise<Buffer> {
+  const generated = await fetch(SAHARA_TTS_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      text,
+      voice_language: 'en',
+      voice_accent: accent,
+      voice_gender: gender,
+      output_audio_format: 'wav'
+    }),
+    signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
+    cache: 'no-store'
+  });
+
+  if (!generated.ok) {
+    throw new Error(`Sahara TTS failed (${generated.status})`);
+  }
+
+  const payload = (await generated.json()) as { data?: { audio_path?: string } };
+  const rawPath = payload.data?.audio_path;
+  if (!rawPath) throw new Error('Sahara did not return an audio path');
+
+  const url = new URL(rawPath);
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname.endsWith('.amazonaws.com')) {
+    throw new Error('Unexpected Sahara audio host');
+  }
+  url.protocol = 'https:';
+
+  const audio = await fetch(url, {
+    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+    cache: 'no-store'
+  });
+  if (!audio.ok) throw new Error('Sahara audio download failed');
+
+  return Buffer.from(await audio.arrayBuffer());
+}
+
+const ACCENT_MAP: Record<string, string> = {
+  yoruba: 'yoruba',
+  igbo: 'igbo',
+  hausa: 'hausa',
+  pidgin: 'pidgin',
+  nigerian_pidgin: 'pidgin'
+};
+
+/**
+ * Generates or retrieves cached WAV audio from Intron Sahara TTS.
+ */
+export async function generateSaharaWav(text: string, options: SaharaOptions = {}): Promise<Buffer> {
+  const key = process.env.SAHARA_API_KEY;
+  if (!key) throw new Error('SAHARA_API_KEY is not configured');
+
+  const rawAccent = (options.accent || process.env.SAHARA_TTS_ACCENT || 'yoruba').trim().toLowerCase();
+  const accent = ACCENT_MAP[rawAccent] || 'yoruba';
+  const gender = (options.gender || process.env.SAHARA_TTS_GENDER || 'female').trim();
+  const cacheKey = `${gender}|${accent}|${text}`;
+
+  const cached = wavCache.get(cacheKey);
+  if (cached) return cached;
+
+  let wav: Buffer;
+  try {
+    wav = await synthesizeOnce(key, text, accent, gender);
+  } catch {
+    wav = await synthesizeOnce(key, text, accent, gender);
+  }
+
+  if (wavCache.size >= CACHE_LIMIT) {
+    const oldest = wavCache.keys().next().value;
+    if (oldest) wavCache.delete(oldest);
+  }
+  wavCache.set(cacheKey, wav);
+  return wav;
+}
