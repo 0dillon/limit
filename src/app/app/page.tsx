@@ -1,0 +1,777 @@
+'use client';
+
+import dynamic from 'next/dynamic';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Crosshair, Footprints, LocateFixed, PhoneCall, RefreshCw, Sparkles, X } from 'lucide-react';
+import AppNav from '@/components/AppNav';
+import IncomingCallModal from '@/components/IncomingCallModal';
+import RetroWindowHeader from '@/components/RetroWindowHeader';
+import HoldButton from '@/components/kokonutui/hold-button';
+import {
+  buildOpeningLine,
+  evaluateZones,
+  findTriggerCandidate,
+  formatDistance,
+  stepToward
+} from '@/lib/geo';
+import { mapProfile, mapZone, type ProfileRow, type ZoneRow } from '@/lib/mappers';
+import {
+  DEFAULT_OPENING_TEMPLATE,
+  type BannedZone,
+  type GeoPoint,
+  type TranscriptTurn,
+  type UserProfile
+} from '@/types/location';
+
+const MapBoard = dynamic(() => import('@/components/MapBoard'), { ssr: false });
+
+type ActiveModalState = {
+  zone: BannedZone;
+  distanceMeters: number;
+  openingLine: string;
+  phoneStatusNote: string | null;
+};
+
+const AI_EXAMPLES = [
+  'Block all fast food restaurants',
+  'Block all bars and clubs',
+  'Block all betting shops'
+];
+
+const DEFAULT_CENTER: GeoPoint = { lat: 6.4281, lng: 3.4219 };
+
+export default function GuardMapPage() {
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [zones, setZones] = useState<BannedZone[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const [position, setPosition] = useState<GeoPoint>(DEFAULT_CENTER);
+  const [demoWalk, setDemoWalk] = useState(false);
+  const [clickMode, setClickMode] = useState<'ban' | 'move'>('ban');
+  const [gpsStatus, setGpsStatus] = useState<string | null>(null);
+
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [aiBuilding, setAiBuilding] = useState(false);
+  const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [draftPoint, setDraftPoint] = useState<GeoPoint | null>(null);
+  const [draftLabel, setDraftLabel] = useState('');
+  const [name, setName] = useState('');
+  const [reason, setReason] = useState('');
+  const [radiusMeters, setRadiusMeters] = useState(200);
+  const [savingZone, setSavingZone] = useState(false);
+  const [focusPoint, setFocusPoint] = useState<GeoPoint | null>(null);
+
+  const [activeModal, setActiveModal] = useState<ActiveModalState | null>(null);
+  const [banner, setBanner] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const triggeringRef = useRef(false);
+  const hasGpsFixRef = useRef(false);
+  const mapCenterRef = useRef<GeoPoint>(DEFAULT_CENTER);
+  const mapClickSeqRef = useRef(0);
+  const nameEditedRef = useRef(false);
+
+  const loadAccountData = useCallback(async () => {
+    try {
+      const [profRes, zonesRes] = await Promise.all([fetch('/api/profile'), fetch('/api/zones')]);
+      if (profRes.ok) {
+        const pData = (await profRes.json()) as { profile: ProfileRow };
+        setProfile(mapProfile(pData.profile));
+      }
+      if (zonesRes.ok) {
+        const zData = (await zonesRes.json()) as { zones: ZoneRow[] };
+        const mapped = zData.zones.map(mapZone);
+        setZones(mapped);
+        if (mapped[0] && !hasGpsFixRef.current) {
+          setFocusPoint({ lat: mapped[0].lat, lng: mapped[0].lng });
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAccountData();
+  }, [loadAccountData]);
+
+  useEffect(() => {
+    if (demoWalk) return;
+    if (typeof window === 'undefined' || !('geolocation' in navigator)) {
+      setGpsStatus('Enable location access or turn on Demo walk below.');
+      return;
+    }
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        if (!hasGpsFixRef.current) {
+          setFocusPoint(next);
+        }
+        hasGpsFixRef.current = true;
+        setPosition(next);
+        setGpsStatus(null);
+      },
+      () => {
+        setGpsStatus('Location paused. Pan map to your area or use Demo walk.');
+      },
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+    );
+
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [demoWalk]);
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 5000);
+    return () => clearInterval(id);
+  }, []);
+
+  const cooldownMinutes = profile?.cooldownMinutes ?? 5;
+  const warningBufferMeters = profile?.warningBufferMeters ?? 150;
+  const openingTemplate = profile?.openingTemplate || DEFAULT_OPENING_TEMPLATE;
+
+  const results = useMemo(
+    () =>
+      evaluateZones(position, zones, {
+        cooldownMinutes,
+        warningBufferMeters,
+        nowMs
+      }),
+    [position, zones, cooldownMinutes, warningBufferMeters, nowMs]
+  );
+
+  const triggerCall = useCallback(
+    async (zone: BannedZone, distanceMeters: number, matchedPlaceName?: string) => {
+      if (triggeringRef.current) return;
+      triggeringRef.current = true;
+
+      const placeLabel = matchedPlaceName || zone.name;
+      const timestamp = Date.now();
+      setNowMs(timestamp);
+      setZones((prev) =>
+        prev.map((item) => (item.id === zone.id ? { ...item, lastTriggeredAt: timestamp } : item))
+      );
+
+      void fetch(`/api/zones/${zone.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ last_triggered_at: new Date(timestamp).toISOString() })
+      });
+
+      const openingLine = buildOpeningLine(zone, openingTemplate, placeLabel);
+      let phoneStatusNote: string | null = null;
+
+      if (profile?.phoneNumber) {
+        try {
+          const res = await fetch('/api/calls/trigger', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              zoneId: zone.id,
+              place: placeLabel,
+              address: zone.address,
+              distanceMeters,
+              reason: zone.reason,
+              openingLine
+            })
+          });
+          const data = (await res.json()) as { ok?: boolean; error?: string };
+          if (res.ok && data.ok) {
+            phoneStatusNote = `Ringing ${profile.phoneNumber} right now…`;
+            setBanner(`Calling ${profile.phoneNumber} for ${placeLabel}.`);
+          } else if (data.error) {
+            phoneStatusNote = data.error;
+          }
+        } catch {
+          phoneStatusNote = null;
+        }
+      } else {
+        phoneStatusNote = 'Add your phone number in Profile so Limit can ring your phone too.';
+      }
+
+      setActiveModal({
+        zone: { ...zone, name: placeLabel },
+        distanceMeters,
+        openingLine,
+        phoneStatusNote
+      });
+      triggeringRef.current = false;
+    },
+    [openingTemplate, profile?.phoneNumber]
+  );
+
+  useEffect(() => {
+    if (loading || activeModal) return;
+    const candidate = findTriggerCandidate(results);
+    if (!candidate) return;
+    void triggerCall(candidate.zone, candidate.distanceMeters, candidate.matchedPlaceName);
+  }, [loading, results, activeModal, triggerCall]);
+
+  const handleAiBlock = async (e?: React.FormEvent, overridePrompt?: string) => {
+    if (e) e.preventDefault();
+    const raw = (overridePrompt ?? aiPrompt).trim();
+    if (!raw || aiBuilding) return;
+    setAiBuilding(true);
+    setBanner(null);
+    const searchCenter = hasGpsFixRef.current || demoWalk ? position : mapCenterRef.current;
+    try {
+      const res = await fetch('/api/rules/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: raw,
+          lat: searchCenter.lat,
+          lng: searchCenter.lng
+        })
+      });
+      const data = (await res.json()) as {
+        zone?: ZoneRow;
+        matchedCount?: number;
+        closestDistance?: string | null;
+        ruleType?: 'category' | 'place';
+        error?: string;
+      };
+      if (!res.ok || !data.zone) {
+        setBanner(data.error || 'Could not create that rule right now.');
+        return;
+      }
+      const mapped = mapZone(data.zone);
+      setZones((prev) => [mapped, ...prev]);
+      const firstMatch = mapped.matchedPlaces[0];
+      setFocusPoint(firstMatch ? { lat: firstMatch.lat, lng: firstMatch.lng } : { lat: mapped.lat, lng: mapped.lng });
+      setAiPrompt('');
+      setBanner(
+        mapped.ruleType === 'category'
+          ? `Added rule "${mapped.name}" (${data.matchedCount ?? mapped.matchedPlaces.length} nearby spots watched).`
+          : `Blocked "${mapped.name}"${data.closestDistance ? ` (${data.closestDistance} away)` : ''}.`
+      );
+    } catch {
+      setBanner('Could not create that rule right now.');
+    } finally {
+      setAiBuilding(false);
+    }
+  };
+
+  const handleRefreshCategory = async (zoneId: string) => {
+    setRefreshingId(zoneId);
+    const searchCenter = hasGpsFixRef.current || demoWalk ? position : mapCenterRef.current;
+    try {
+      const res = await fetch('/api/rules/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'refresh',
+          zoneId,
+          lat: searchCenter.lat,
+          lng: searchCenter.lng
+        })
+      });
+      const data = (await res.json()) as { zone?: ZoneRow; matchedCount?: number };
+      if (res.ok && data.zone) {
+        const updated = mapZone(data.zone);
+        setZones((prev) => prev.map((z) => (z.id === zoneId ? updated : z)));
+        setBanner(`Updated "${updated.name}" (${data.matchedCount ?? updated.matchedPlaces.length} nearby spots).`);
+      }
+    } finally {
+      setRefreshingId(null);
+    }
+  };
+
+  const handleMapClick = async (point: GeoPoint) => {
+    if (demoWalk && clickMode === 'move') {
+      setPosition(point);
+      return;
+    }
+
+    const seq = ++mapClickSeqRef.current;
+    nameEditedRef.current = false;
+    setDraftPoint(point);
+    setName('');
+    setDraftLabel('Looking up place…');
+
+    try {
+      const res = await fetch(`/api/places/reverse?lat=${point.lat}&lng=${point.lng}`);
+      if (!res.ok || seq !== mapClickSeqRef.current) return;
+      const data = (await res.json()) as { name?: string; address?: string };
+      if (seq !== mapClickSeqRef.current) return;
+      const resolvedName = data.name?.trim() || '';
+      const resolvedAddress = data.address?.trim() || resolvedName;
+      setDraftLabel(resolvedAddress);
+      if (!nameEditedRef.current) {
+        setName(resolvedName);
+      }
+    } catch {
+      if (seq === mapClickSeqRef.current) {
+        setDraftLabel('');
+      }
+    }
+  };
+
+  const handleSaveZone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!draftPoint) return;
+    const placeName = (name.trim() || draftLabel || 'Blocked Spot').trim();
+    setSavingZone(true);
+    try {
+      const res = await fetch('/api/zones', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: placeName,
+          address: draftLabel || undefined,
+          lat: draftPoint.lat,
+          lng: draftPoint.lng,
+          radius_meters: radiusMeters,
+          reason: reason.trim() || undefined
+        })
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { zone: ZoneRow };
+        const mapped = mapZone(data.zone);
+        setZones((prev) => [mapped, ...prev]);
+        setFocusPoint({ lat: mapped.lat, lng: mapped.lng });
+        setDraftPoint(null);
+        setDraftLabel('');
+        setName('');
+        setReason('');
+      }
+    } finally {
+      setSavingZone(false);
+    }
+  };
+
+  const handleDeleteZone = async (id: string) => {
+    const res = await fetch(`/api/zones/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      setZones((prev) => prev.filter((z) => z.id !== id));
+    }
+  };
+
+  const handleRecenter = () => {
+    if (!('geolocation' in navigator)) return;
+    setDemoWalk(false);
+    navigator.geolocation.getCurrentPosition((pos) => {
+      const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      setPosition(next);
+      setFocusPoint(next);
+      setGpsStatus(null);
+    });
+  };
+
+  const logInAppCall = async (
+    zone: BannedZone,
+    distanceMeters: number,
+    openingLine: string,
+    status: 'answered' | 'declined'
+  ): Promise<string | null> => {
+    try {
+      const res = await fetch('/api/calls/log', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          zone_id: zone.id,
+          zone_name: zone.name,
+          distance_meters: distanceMeters,
+          channel: 'browser',
+          status,
+          opening_line: openingLine,
+          transcript: status === 'answered' ? [{ role: 'guard', text: openingLine }] : []
+        })
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { log: { id: string } };
+      return data.log.id;
+    } catch {
+      return null;
+    }
+  };
+
+  const saveTranscript = (logId: string | null, transcript: TranscriptTurn[], excuse?: string) => {
+    if (!logId) return;
+    void fetch('/api/calls/log', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: logId, transcript, excuse })
+    });
+  };
+
+  const closest = results[0] ?? null;
+
+  return (
+    <div className="flex min-h-dvh flex-col">
+      <AppNav />
+
+      <main className="mx-auto grid w-full max-w-7xl flex-1 gap-4 px-4 pb-24 pt-4 sm:pb-6 md:grid-cols-[410px_minmax(0,1fr)]">
+        <aside className="retro-chassis order-2 flex flex-col overflow-hidden md:order-1 md:max-h-[calc(100dvh-100px)]">
+          <RetroWindowHeader title="Location Guard" />
+          <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-3">
+          <div className="crt-screen flex items-center justify-between gap-3 px-3.5 py-3">
+            <div className="min-w-0">
+              <p className="pixel crt-muted m-0 text-[10px] font-semibold">
+                {closest?.zone.active && closest.status === 'breached'
+                  ? 'Too close'
+                  : 'Nearest spot'}
+              </p>
+              <p className="mono m-0 mt-1 truncate text-sm font-bold">
+                {closest ? closest.matchedPlaceName || closest.zone.name : 'No spots yet'}
+              </p>
+            </div>
+            <span className="pixel crt-amber shrink-0 text-sm font-bold">
+              {closest ? formatDistance(closest.distanceMeters) : '-- m'}
+            </span>
+          </div>
+
+          <div className="flex flex-col gap-3 border border-ink bg-tile p-3.5">
+            <div className="flex items-center justify-between gap-2 border-b border-ink pb-2">
+              <h1 className="m-0 text-sm font-bold text-ink">Block with AI</h1>
+              <button
+                type="button"
+                className={`ui-btn min-h-8 px-3 text-xs ${
+                  clickMode === 'ban' ? 'bg-ink crt-amber [box-shadow:var(--shadow-recessed)]' : ''
+                }`}
+                onClick={() => setClickMode('ban')}
+              >
+                <Crosshair className="h-3.5 w-3.5" />
+                Tap map
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleAiBlock(e)} className="flex gap-2">
+              <input
+                className="ui-input"
+                value={aiPrompt}
+                onChange={(e) => setAiPrompt(e.target.value)}
+                placeholder='e.g. "Block all fast food restaurants"'
+              />
+              <button
+                type="submit"
+                className="ui-btn ui-btn-primary h-10 shrink-0 px-3.5 text-xs"
+                disabled={aiBuilding || !aiPrompt.trim()}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {aiBuilding ? 'Blocking…' : 'Block'}
+              </button>
+            </form>
+
+            <div className="flex flex-wrap gap-1.5">
+              {AI_EXAMPLES.map((example) => (
+                <button
+                  key={example}
+                  type="button"
+                  disabled={aiBuilding}
+                  onClick={() => void handleAiBlock(undefined, example)}
+                  className="border border-ink bg-well px-2 py-1 text-[11px] font-semibold text-ink hover:bg-tile disabled:opacity-45"
+                >
+                  {example}
+                </button>
+              ))}
+            </div>
+
+            {draftPoint && (
+              <form onSubmit={handleSaveZone} className="retro-well flex flex-col gap-3 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="mono text-xs font-bold text-ink">New rule</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftPoint(null);
+                      setDraftLabel('');
+                    }}
+                    className="text-ink"
+                    aria-label="Cancel"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <input
+                  className="ui-input"
+                  value={name}
+                  onChange={(e) => {
+                    nameEditedRef.current = true;
+                    setName(e.target.value);
+                  }}
+                  placeholder={draftLabel === 'Looking up place…' ? 'Looking up place…' : 'Place name'}
+                  required
+                />
+                <input
+                  className="ui-input"
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  placeholder="Why are you blocking it?"
+                />
+
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-semibold text-ink" htmlFor="guard-radius">
+                    Call me within <span className="mono">{radiusMeters} m</span>
+                  </label>
+                  <input
+                    id="guard-radius"
+                    type="range"
+                    min={25}
+                    max={1500}
+                    step={5}
+                    value={radiusMeters}
+                    onChange={(e) => setRadiusMeters(Number(e.target.value))}
+                    className="accent-mint"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className="ui-btn ui-btn-primary min-h-10 w-full text-xs"
+                  disabled={savingZone}
+                >
+                  {savingZone ? 'Saving…' : 'Block this place'}
+                </button>
+              </form>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between px-0.5">
+              <h2 className="m-0 text-sm font-bold text-ink">Blocked spots</h2>
+              <span className="retro-tag mono">{results.length}</span>
+            </div>
+
+            {loading ? (
+              <div className="border border-ink bg-tile p-4 text-xs font-medium text-muted">
+                Loading your blocked spots…
+              </div>
+            ) : results.length === 0 ? (
+              <div className="border border-ink bg-tile p-4 text-xs font-medium leading-relaxed text-muted">
+                Describe what to block above (like &ldquo;Block all fast food restaurants&rdquo;) or tap anywhere on the map.
+              </div>
+            ) : (
+              <div className="flex flex-col divide-y divide-ink border border-ink bg-tile">
+                {results.map(({ zone, distanceMeters, status, inCooldown, cooldownRemainingMs, matchedPlaceName, matchedPoint }) => (
+                  <div
+                    key={zone.id}
+                    className={`flex flex-col gap-3 p-3.5 ${
+                      zone.active && status === 'breached' ? 'bg-[var(--color-danger-soft)]' : ''
+                    }`}
+                  >
+                    <div
+                      className="flex cursor-pointer items-start justify-between gap-2"
+                      onClick={() => setFocusPoint(matchedPoint ?? { lat: zone.lat, lng: zone.lng })}
+                    >
+                      <div className="min-w-0">
+                        <p className="m-0 truncate text-[15px] font-bold text-ink">{zone.name}</p>
+                        <p className="mono m-0 mt-0.5 text-xs font-medium text-muted">
+                          {zone.ruleType === 'category'
+                            ? `${formatDistance(distanceMeters)} from ${matchedPlaceName || 'nearest'} · ${zone.matchedPlaces.length} spots`
+                            : `${formatDistance(distanceMeters)} away · ${zone.radiusMeters} m block`}
+                        </p>
+                      </div>
+                      <span
+                        className={`retro-tag shrink-0 ${
+                          !zone.active
+                            ? ''
+                            : status === 'breached'
+                              ? 'retro-tag-danger'
+                              : status === 'approaching'
+                                ? 'retro-tag-amber'
+                                : 'retro-tag-ok'
+                        }`}
+                      >
+                        <span
+                          className={`retro-led ${
+                            !zone.active
+                              ? ''
+                              : status === 'breached'
+                                ? 'retro-led-danger'
+                                : status === 'approaching'
+                                  ? 'retro-led-amber'
+                                  : 'retro-led-ok'
+                          }`}
+                          aria-hidden
+                        />
+                        {!zone.active
+                          ? 'Paused'
+                          : inCooldown
+                            ? `Cooldown ${Math.ceil(cooldownRemainingMs / 60000)}m`
+                            : status === 'breached'
+                              ? 'Too close'
+                              : status === 'approaching'
+                                ? 'Getting close'
+                                : 'Protected'}
+                      </span>
+                    </div>
+
+                    {zone.reason && (
+                      <p className="retro-well m-0 px-3 py-2 text-xs font-medium text-ink">
+                        Why: {zone.reason}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-primary min-h-9 px-3.5 text-xs"
+                        onClick={() => void triggerCall(zone, distanceMeters, matchedPlaceName)}
+                      >
+                        <PhoneCall className="h-3.5 w-3.5" />
+                        Test call
+                      </button>
+
+                      {zone.ruleType === 'category' && (
+                        <button
+                          type="button"
+                          className="ui-btn min-h-9 px-3 text-xs"
+                          disabled={refreshingId === zone.id}
+                          onClick={() => void handleRefreshCategory(zone.id)}
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          {refreshingId === zone.id ? 'Scanning…' : 'Scan nearby'}
+                        </button>
+                      )}
+
+                      {demoWalk && (
+                        <button
+                          type="button"
+                          className="ui-btn min-h-9 px-3.5 text-xs"
+                          onClick={() => {
+                            const target = matchedPoint ?? { lat: zone.lat, lng: zone.lng };
+                            const next = stepToward(position, target, 90);
+                            setPosition(next);
+                            setFocusPoint(next);
+                          }}
+                        >
+                          <Footprints className="h-3.5 w-3.5" />
+                          Walk closer
+                        </button>
+                      )}
+
+                      {!profile?.strictMode && (
+                        <HoldButton
+                          variant="red"
+                          holdDuration={1200}
+                          className="h-9 min-w-28 rounded-none border border-ink px-3.5 text-xs font-semibold [box-shadow:var(--shadow-key)]"
+                          holdingLabel="Keep holding…"
+                          completeLabel="Removed"
+                          onHoldComplete={() => void handleDeleteZone(zone.id)}
+                        >
+                          Hold to remove
+                        </HoldButton>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="mt-auto flex items-center justify-between gap-2 border-t border-ink pt-3">
+            <button
+              type="button"
+              className={`ui-btn min-h-9 px-3.5 text-xs ${
+                demoWalk ? 'bg-ink crt-amber [box-shadow:var(--shadow-recessed)]' : ''
+              }`}
+              onClick={() => {
+                setDemoWalk((prev) => {
+                  const next = !prev;
+                  setClickMode(next ? 'move' : 'ban');
+                  return next;
+                });
+              }}
+            >
+              <Footprints className="h-3.5 w-3.5" />
+              {demoWalk ? 'Exit demo walk' : 'Demo walk'}
+            </button>
+            <button type="button" className="ui-btn min-h-9 px-3.5 text-xs" onClick={handleRecenter}>
+              <LocateFixed className="h-3.5 w-3.5" />
+              My location
+            </button>
+          </div>
+          </div>
+        </aside>
+
+        <section
+          aria-label="Blocked spots map"
+          className="retro-panel relative isolate z-0 order-1 flex h-[400px] flex-col overflow-hidden md:order-2 md:h-[calc(100dvh-100px)]"
+        >
+          <RetroWindowHeader title="Live map" />
+          <div className="relative flex-1 overflow-hidden">
+          {demoWalk && (
+            <div className="pointer-events-auto absolute left-14 top-3 z-[500]">
+              <button
+                type="button"
+                onClick={() => setClickMode(clickMode === 'move' ? 'ban' : 'move')}
+                className="ui-btn min-h-8 px-3 text-xs"
+              >
+                {clickMode === 'move'
+                  ? 'Demo walk: Tap map to move yourself'
+                  : 'Demo walk: Tap map to drop pin'}
+              </button>
+            </div>
+          )}
+
+          {(gpsStatus || banner) && (
+            <div className="absolute inset-x-4 bottom-4 z-[500] flex flex-col gap-2">
+              {banner && (
+                <div className="flex items-center justify-between gap-3 border-2 border-ink bg-tile px-4 py-2 text-xs font-semibold text-ink [box-shadow:var(--shadow-hardware)]">
+                  <span>{banner}</span>
+                  <button
+                    type="button"
+                    className="ui-btn min-h-8 px-3 text-xs"
+                    onClick={() => setBanner(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+              {gpsStatus && (
+                <div className="crt-screen flex items-center justify-between gap-3 px-4 py-2 text-xs font-medium">
+                  <span className="mono">{gpsStatus}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <MapBoard
+            userPosition={position}
+            zones={zones}
+            results={results}
+            warningBufferMeters={warningBufferMeters}
+            draftPoint={draftPoint}
+            focusPoint={focusPoint}
+            clickMode={clickMode}
+            onMapClick={(pt) => void handleMapClick(pt)}
+            onCenterChange={(pt) => {
+              mapCenterRef.current = pt;
+            }}
+          />
+          </div>
+        </section>
+      </main>
+
+      {activeModal && (
+        <IncomingCallModal
+          zone={activeModal.zone}
+          distanceMeters={activeModal.distanceMeters}
+          openingLine={activeModal.openingLine}
+          voiceAccent={profile?.voiceAccent || 'yoruba'}
+          voiceGender={profile?.voiceGender || 'female'}
+          phoneStatusNote={activeModal.phoneStatusNote}
+          onAnswered={() =>
+            logInAppCall(
+              activeModal.zone,
+              activeModal.distanceMeters,
+              activeModal.openingLine,
+              'answered'
+            )
+          }
+          onDeclined={() => {
+            void logInAppCall(
+              activeModal.zone,
+              activeModal.distanceMeters,
+              activeModal.openingLine,
+              'declined'
+            );
+          }}
+          onTranscriptUpdate={saveTranscript}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+    </div>
+  );
+}
