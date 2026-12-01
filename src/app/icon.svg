@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
+  <!-- CRT dark screen + 2px hardware frame -->
+  <rect width="32" height="32" fill="#151412" />
+  <rect x="2" y="2" width="28" height="28" fill="#111310" />
+  <!-- Subtle CRT scanlines -->
+  <rect x="2" y="6" width="28" height="1" fill="#1b1e19" />
+  <rect x="2" y="10" width="28" height="1" fill="#1b1e19" />
+  <rect x="2" y="14" width="28" height="1" fill="#1b1e19" />
+  <rect x="2" y="18" width="28" height="1" fill="#1b1e19" />
+  <rect x="2" y="22" width="28" height="1" fill="#1b1e19" />
+  <rect x="2" y="26" width="28" height="1" fill="#1b1e19" />
+  <!-- Phosphor green active guard LED -->
+  <rect x="25" y="4" width="3" height="3" fill="#64e37a" />
+  <!-- Amber shield outline + exclamation mark -->
+  <path
+    d="M16 6L8 9.2V15.5C8 20.5 11.4 24.7 16 26.2C20.6 24.7 24 20.5 24 15.5V9.2L16 6Z"
+    stroke="#F2AE2E"
+    stroke-width="2.2"
+    stroke-linejoin="miter"
+  />
+  <rect x="14.9" y="11" width="2.2" height="6.2" fill="#F2AE2E" />
+  <rect x="14.9" y="19" width="2.2" height="2.2" fill="#F2AE2E" />
+</svg>
