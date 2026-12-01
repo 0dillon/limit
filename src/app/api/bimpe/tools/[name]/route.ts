@@ -28,7 +28,7 @@ export async function POST(
   const args = (await request.json().catch(() => ({}))) as Record<string, unknown>;
 
   if (name === 'get_call_context') {
-    const context = getLatestCallContext();
+    const context = await getLatestCallContext();
     if (!context) {
       return NextResponse.json({
         place: 'a banned fast food spot',

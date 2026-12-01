@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { getCallContextById, updateCallContextHistory } from '@/lib/call-context-store';
+import { getPublicBaseUrl } from '@/lib/call-providers';
 import { buildLimitSystemPrompt } from '@/lib/prompt';
 import { escapeXml, signTwilioToken, verifyTwilioToken } from '@/lib/twilio-sign';
 
@@ -66,7 +67,7 @@ export async function POST(request: NextRequest) {
     });
   }
 
-  const ctx = getCallContextById(ref);
+  const ctx = await getCallContextById(ref);
   if (!ctx) {
     return new Response('<Response><Say>Call context expired.</Say></Response>', {
       headers: { 'Content-Type': 'text/xml' }
@@ -88,12 +89,12 @@ export async function POST(request: NextRequest) {
     const history = [...(ctx.history || [{ role: 'assistant' as const, content: ctx.openingLine }]), { role: 'user' as const, content: speechResult }];
     const reply = await generateGuardReply(ctx.place, ctx.distanceMeters, ctx.reason, history);
     const updatedHistory = [...history, { role: 'assistant' as const, content: reply }];
-    updateCallContextHistory(ctx.id, updatedHistory);
+    await updateCallContextHistory(ctx.id, updatedHistory);
     lineToSpeak = reply;
     turnIndex = updatedHistory.length - 1;
   }
 
-  const publicUrl = (process.env.LIMIT_PUBLIC_URL || '').trim().replace(/\/$/, '');
+  const publicUrl = getPublicBaseUrl();
   const useSahara = Boolean(process.env.SAHARA_API_KEY && publicUrl.startsWith('https://'));
   const nextAction = `${publicUrl}/api/twilio/twiml?ref=${encodeURIComponent(ctx.id)}&sig=${sig}`;
 

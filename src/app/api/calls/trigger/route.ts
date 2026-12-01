@@ -31,14 +31,18 @@ export async function POST(request: NextRequest) {
 
     let profilePhone = '';
     let profileTemplate = '';
+    let profileAccent = 'yoruba';
+    let profileGender: 'female' | 'male' = 'female';
     if (user) {
       const { data: profile } = await supabase
         .from('profiles')
-        .select('phone_number, opening_template')
+        .select('phone_number, opening_template, voice_accent, voice_gender')
         .eq('id', user.id)
         .single();
       profilePhone = profile?.phone_number || '';
       profileTemplate = profile?.opening_template || '';
+      profileAccent = profile?.voice_accent || 'yoruba';
+      profileGender = profile?.voice_gender === 'male' ? 'male' : 'female';
     }
 
     const readiness = getProviderReadiness();
@@ -85,7 +89,9 @@ export async function POST(request: NextRequest) {
       address: body.address,
       distanceMeters,
       reason: body.reason,
-      openingLine
+      openingLine,
+      voiceAccent: profileAccent,
+      voiceGender: profileGender
     };
 
     const result =
@@ -116,9 +122,12 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error('Outbound call trigger failed:', error);
-    return Response.json(
-      { error: 'Could not reach your phone just now. Continuing in-app call.' },
-      { status: 502 }
-    );
+    const msg = error instanceof Error ? error.message : '';
+    const detail = /unverified|verified recipient|21219|573002/i.test(msg)
+      ? 'Verify your phone number in Twilio Verified Caller IDs first. Continuing in-app call.'
+      : /From.+invalid|21212|21606/i.test(msg)
+        ? 'Your TWILIO_PHONE_NUMBER is not active on this account. Continuing in-app call.'
+        : 'Could not reach your phone just now. Continuing in-app call.';
+    return Response.json({ error: detail }, { status: 502 });
   }
 }

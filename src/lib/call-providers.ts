@@ -1,7 +1,8 @@
 import 'server-only';
 import { buildLimitSystemPrompt } from '@/lib/prompt';
 import { saveCallContext } from '@/lib/call-context-store';
-import { escapeXml, signTwilioToken } from '@/lib/twilio-sign';
+import { generateSaharaWav } from '@/lib/sahara';
+import { signTwilioToken } from '@/lib/twilio-sign';
 
 export type OutboundCallRequest = {
   phoneNumber: string;
@@ -10,6 +11,8 @@ export type OutboundCallRequest = {
   distanceMeters: number;
   reason?: string;
   openingLine: string;
+  voiceAccent?: string;
+  voiceGender?: 'female' | 'male';
 };
 
 export type ProviderReadiness = {
@@ -29,8 +32,19 @@ export function isE164(phone: string): boolean {
   return /^\+[1-9]\d{7,14}$/.test(phone.trim());
 }
 
+export function getPublicBaseUrl(): string {
+  const explicit = (process.env.LIMIT_PUBLIC_URL || '').trim();
+  const vercelProd = process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`
+    : '';
+  const vercelPreview = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.trim()}` : '';
+  const chosen = explicit || vercelProd || vercelPreview;
+  if (!chosen || chosen.includes('example.com')) return '';
+  return chosen.replace(/\/$/, '');
+}
+
 export function getProviderReadiness(): ProviderReadiness {
-  const publicUrl = (process.env.LIMIT_PUBLIC_URL || '').trim();
+  const publicUrl = getPublicBaseUrl();
   return {
     saharaTts: Boolean(process.env.SAHARA_API_KEY),
     stt: Boolean(process.env.GROQ_API_KEY || process.env.SAHARA_API_KEY || process.env.GEMINI_API_KEY),
@@ -42,7 +56,7 @@ export function getProviderReadiness(): ProviderReadiness {
         process.env.TWILIO_AUTH_TOKEN &&
         process.env.TWILIO_PHONE_NUMBER
     ),
-    publicHttps: publicUrl.startsWith('https://') && !publicUrl.includes('example.com'),
+    publicHttps: publicUrl.startsWith('https://'),
     defaultPhone: (process.env.DEFAULT_USER_PHONE || '').trim()
   };
 }
@@ -54,12 +68,11 @@ export async function placeVapiCall(input: OutboundCallRequest): Promise<{ provi
     throw new Error('Vapi requires VAPI_API_KEY and VAPI_PHONE_NUMBER_ID');
   }
 
-  const publicUrl = (process.env.LIMIT_PUBLIC_URL || '').replace(/\/$/, '');
+  const publicUrl = getPublicBaseUrl();
   const hasSaharaWebhook =
     Boolean(process.env.SAHARA_API_KEY) &&
     Boolean(process.env.VAPI_WEBHOOK_SECRET) &&
-    publicUrl.startsWith('https://') &&
-    !publicUrl.includes('example.com');
+    publicUrl.startsWith('https://');
 
   const systemPrompt = buildLimitSystemPrompt(input.place, input.distanceMeters, input.reason);
   const voiceConfig = hasSaharaWebhook
@@ -134,7 +147,7 @@ export async function placeVapiCall(input: OutboundCallRequest): Promise<{ provi
   }
 
   const data = (await response.json()) as { id: string };
-  saveCallContext({
+  await saveCallContext({
     provider: 'vapi',
     providerCallId: data.id,
     phoneNumber: input.phoneNumber,
@@ -156,7 +169,7 @@ export async function placeBimpeCall(input: OutboundCallRequest): Promise<{ prov
   }
 
   // Persist context before dialing so Bimpe's `get_call_context` tool reads it right away.
-  saveCallContext({
+  await saveCallContext({
     provider: 'bimpe',
     phoneNumber: input.phoneNumber,
     place: input.place,
@@ -203,7 +216,7 @@ export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ pro
     throw new Error('Twilio requires TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_PHONE_NUMBER');
   }
 
-  const ctx = saveCallContext({
+  const ctx = await saveCallContext({
     provider: 'twilio',
     phoneNumber: input.phoneNumber,
     place: input.place,
@@ -211,11 +224,21 @@ export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ pro
     distanceMeters: input.distanceMeters,
     reason: input.reason,
     openingLine: input.openingLine,
+    voiceAccent: input.voiceAccent,
+    voiceGender: input.voiceGender,
     history: [{ role: 'assistant', content: input.openingLine }]
   });
 
-  const publicUrl = (process.env.LIMIT_PUBLIC_URL || '').trim().replace(/\/$/, '');
-  const hasPublicWebhook = publicUrl.startsWith('https://') && !publicUrl.includes('example.com');
+  const publicUrl = getPublicBaseUrl();
+  const hasPublicWebhook = publicUrl.startsWith('https://');
+
+  if (hasPublicWebhook && process.env.SAHARA_API_KEY) {
+    // Pre-warm opening line WAV while the phone rings so answer playback starts immediately.
+    void generateSaharaWav(input.openingLine, {
+      accent: input.voiceAccent,
+      gender: input.voiceGender
+    }).catch(() => {});
+  }
 
   const form = new URLSearchParams();
   form.set('To', input.phoneNumber);
@@ -224,17 +247,11 @@ export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ pro
   if (hasPublicWebhook) {
     const sig = signTwilioToken(ctx.id);
     form.set('Url', `${publicUrl}/api/twilio/twiml?ref=${encodeURIComponent(ctx.id)}&sig=${sig}`);
-    form.set('Method', 'POST');
   } else {
-    const reminder = input.reason
-      ? `<Pause length="1"/><Say voice="alice">${escapeXml(
-          `Remember why you blocked ${input.place}: ${input.reason}. Turn around now.`
-        )}</Say>`
-      : '';
-    form.set(
-      'Twiml',
-      `<Response><Say voice="alice">${escapeXml(input.openingLine)}</Say>${reminder}</Response>`
-    );
+    const spoken = input.reason
+      ? `${input.openingLine}. Remember why you blocked ${input.place}: ${input.reason}. Turn around now.`
+      : input.openingLine;
+    form.set('Url', `https://twimlets.com/message?Message=${encodeURIComponent(spoken)}`);
   }
 
   const auth = Buffer.from(`${sid}:${token}`).toString('base64');

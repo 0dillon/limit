@@ -15,7 +15,7 @@ export async function GET(request: NextRequest) {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const ctx = getCallContextById(ref);
+  const ctx = await getCallContextById(ref);
   if (!ctx) {
     return Response.json({ error: 'Not found' }, { status: 404 });
   }
@@ -25,7 +25,10 @@ export async function GET(request: NextRequest) {
     (Number.isInteger(turnIndex) && ctx.history?.[turnIndex]?.content) || ctx.openingLine;
 
   try {
-    const wav = await generateSaharaWav(text);
+    const wav = await generateSaharaWav(text, {
+      accent: ctx.voiceAccent,
+      gender: ctx.voiceGender
+    });
     return new Response(new Uint8Array(wav), {
       headers: {
         'Content-Type': 'audio/wav',
