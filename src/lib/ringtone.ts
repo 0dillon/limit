@@ -128,7 +128,7 @@ export async function pollPhoneCallStatus(
   onStatus: (message: string) => void
 ): Promise<void> {
   const terminal = new Set(['completed', 'busy', 'no-answer', 'failed', 'canceled']);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 12; i++) {
     await new Promise((r) => setTimeout(r, 2500));
     try {
       const res = await fetch(`/api/calls/status?sid=${encodeURIComponent(providerCallId)}`);

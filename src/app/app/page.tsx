@@ -226,7 +226,12 @@ export default function GuardMapPage() {
       zone: BannedZone,
       distanceMeters: number,
       matchedPlaceName?: string,
-      options?: { strikeLevel?: number; targetPoint?: GeoPoint; customLine?: string }
+      options?: {
+        strikeLevel?: number;
+        targetPoint?: GeoPoint;
+        customLine?: string;
+        skipCooldown?: boolean;
+      }
     ) => {
       if (triggeringRef.current) return;
       triggeringRef.current = true;
@@ -234,17 +239,20 @@ export default function GuardMapPage() {
       const strikeLevel = options?.strikeLevel ?? 1;
       const targetPoint = options?.targetPoint ?? { lat: zone.lat, lng: zone.lng };
       const placeLabel = matchedPlaceName || zone.name;
-      const timestamp = Date.now();
-      setNowMs(timestamp);
-      setZones((prev) =>
-        prev.map((item) => (item.id === zone.id ? { ...item, lastTriggeredAt: timestamp } : item))
-      );
 
-      void fetch(`/api/zones/${zone.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ last_triggered_at: new Date(timestamp).toISOString() })
-      });
+      if (!options?.skipCooldown) {
+        const timestamp = Date.now();
+        setNowMs(timestamp);
+        setZones((prev) =>
+          prev.map((item) => (item.id === zone.id ? { ...item, lastTriggeredAt: timestamp } : item))
+        );
+
+        void fetch(`/api/zones/${zone.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ last_triggered_at: new Date(timestamp).toISOString() })
+        });
+      }
 
       const openingLine =
         options?.customLine ||
@@ -917,7 +925,8 @@ export default function GuardMapPage() {
                         className="ui-btn ui-btn-primary min-h-9 px-3.5 text-xs"
                         onClick={() =>
                           void triggerCall(zone, distanceMeters, matchedPlaceName, {
-                            targetPoint: matchedPoint ?? { lat: zone.lat, lng: zone.lng }
+                            targetPoint: matchedPoint ?? { lat: zone.lat, lng: zone.lng },
+                            skipCooldown: true
                           })
                         }
                       >
@@ -963,11 +972,36 @@ export default function GuardMapPage() {
                                   target,
                                   Math.max(0, distanceMeters - Math.min(15, zone.radiusMeters - 5))
                                 );
+                                setZones((prev) =>
+                                  prev.map((item) =>
+                                    item.id === zone.id ? { ...item, lastTriggeredAt: null } : item
+                                  )
+                                );
                                 setPosition(next);
                                 setFocusPoint({ ...next, zoom: 17 });
                               }}
                             >
                               Step inside
+                            </button>
+                          )}
+                          {inCooldown && (
+                            <button
+                              type="button"
+                              className="ui-btn min-h-9 px-3 text-xs"
+                              onClick={() => {
+                                setZones((prev) =>
+                                  prev.map((item) =>
+                                    item.id === zone.id ? { ...item, lastTriggeredAt: null } : item
+                                  )
+                                );
+                                void fetch(`/api/zones/${zone.id}`, {
+                                  method: 'PATCH',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ last_triggered_at: null })
+                                });
+                              }}
+                            >
+                              Reset cooldown
                             </button>
                           )}
                         </>
@@ -1004,6 +1038,9 @@ export default function GuardMapPage() {
                   setClickMode(next ? 'move' : 'ban');
                   locationSourceRef.current = next ? 'demo' : hasGpsFixRef.current ? 'gps' : 'ip';
                   setLocationSource(locationSourceRef.current);
+                  if (next) {
+                    setZones((zPrev) => zPrev.map((item) => ({ ...item, lastTriggeredAt: null })));
+                  }
                   return next;
                 });
               }}
