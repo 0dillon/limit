@@ -283,10 +283,10 @@ export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ pro
     }).catch(() => {});
   }
 
+  // Keep parameters strictly to To, From, and Url — Twilio Trial rejects extra options like Timeout or Method.
   const form = new URLSearchParams();
   form.set('To', input.phoneNumber);
   form.set('From', from);
-  form.set('Timeout', '30');
 
   if (hasPublicWebhook) {
     const sig = signTwilioToken(ctx.id);
