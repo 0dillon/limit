@@ -69,18 +69,102 @@ export function startRingtone(): () => void {
   };
 }
 
+export function primeBrowserSpeech(): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.resume();
+    const blank = new SpeechSynthesisUtterance(' ');
+    blank.volume = 0;
+    blank.rate = 2;
+    window.speechSynthesis.speak(blank);
+  } catch {
+    // Ignore on restricted environments
+  }
+}
+
 export function speakBrowserFallback(text: string): Promise<void> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       resolve();
       return;
     }
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = 0.98;
-    utterance.pitch = 1;
-    utterance.onend = () => resolve();
-    utterance.onerror = () => resolve();
-    window.speechSynthesis.speak(utterance);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(guardTimer);
+      resolve();
+    };
+    const guardTimer = setTimeout(finish, Math.max(4000, text.length * 95));
+
+    try {
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.resume();
+      const utterance = new SpeechSynthesisUtterance(text);
+      const voices = window.speechSynthesis.getVoices();
+      const preferred =
+        voices.find((v) => /en[-_]NG/i.test(v.lang)) ||
+        voices.find((v) => /en[-_]GB/i.test(v.lang)) ||
+        voices.find((v) => /^en/i.test(v.lang));
+      if (preferred) utterance.voice = preferred;
+      utterance.rate = 0.98;
+      utterance.pitch = 1;
+      utterance.onend = finish;
+      utterance.onerror = finish;
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      finish();
+    }
   });
+}
+
+export const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+export async function pollPhoneCallStatus(
+  providerCallId: string,
+  phoneNumber: string,
+  onStatus: (message: string) => void
+): Promise<void> {
+  const terminal = new Set(['completed', 'busy', 'no-answer', 'failed', 'canceled']);
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, 2500));
+    try {
+      const res = await fetch(`/api/calls/status?sid=${encodeURIComponent(providerCallId)}`);
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        status?: string;
+        duration?: number;
+        forwardedFrom?: string | null;
+      };
+      if (!data.ok || !data.status) continue;
+      const st = data.status;
+
+      if (st === 'queued') {
+        onStatus(`Dialing ${phoneNumber} via Twilio…`);
+      } else if (st === 'ringing') {
+        onStatus(`Phone (${phoneNumber}) is ringing now…`);
+      } else if (st === 'in-progress') {
+        onStatus(`Phone call answered on ${phoneNumber}.`);
+      } else if (st === 'completed' && data.forwardedFrom) {
+        onStatus(
+          `Carrier forwarded ${phoneNumber} (${data.duration || 0}s) — check Silence Unknown Callers / spam block for +1 737 numbers.`
+        );
+      } else if (st === 'no-answer' || st === 'busy') {
+        onStatus(
+          `No answer on ${phoneNumber} (${st}) — check Silence Unknown Callers or carrier blocking.`
+        );
+      } else if (st === 'failed' || st === 'canceled') {
+        onStatus(`Twilio could not complete call (${st}). Continuing in-app voice.`);
+      } else if (st === 'completed') {
+        onStatus(`Phone call finished (${data.duration || 0}s).`);
+      }
+
+      if (terminal.has(st)) break;
+    } catch {
+      // Ignore polling hiccup
+    }
+  }
 }

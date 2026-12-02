@@ -28,6 +28,7 @@ import {
   haversineMeters,
   stepToward
 } from '@/lib/geo';
+import { pollPhoneCallStatus } from '@/lib/ringtone';
 import { mapProfile, mapZone, type ProfileRow, type ZoneRow } from '@/lib/mappers';
 import {
   DEFAULT_OPENING_TEMPLATE,
@@ -134,6 +135,21 @@ export default function GuardMapPage() {
 
   useEffect(() => {
     void loadAccountData();
+    const syncProfileOnFocus = () => {
+      if (document.visibilityState !== 'visible') return;
+      void fetch('/api/profile')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((pData: { profile?: ProfileRow } | null) => {
+          if (pData?.profile) setProfile(mapProfile(pData.profile));
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('focus', syncProfileOnFocus);
+    document.addEventListener('visibilitychange', syncProfileOnFocus);
+    return () => {
+      window.removeEventListener('focus', syncProfileOnFocus);
+      document.removeEventListener('visibilitychange', syncProfileOnFocus);
+    };
   }, [loadAccountData]);
 
   const pauseLiveWatch = demoWalk || locationSource === 'manual';
@@ -235,45 +251,67 @@ export default function GuardMapPage() {
         (strikeLevel > 1
           ? `Strike ${strikeLevel}! You are STILL inside ${placeLabel}. Leave the perimeter right now to unlock your phone!`
           : buildOpeningLine(zone, openingTemplate, placeLabel));
-      let phoneStatusNote: string | null = null;
-
-      if (profile?.phoneNumber) {
-        try {
-          const res = await fetch('/api/calls/trigger', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              zoneId: zone.id,
-              place: placeLabel,
-              address: zone.address,
-              distanceMeters,
-              reason: zone.reason,
-              openingLine
-            })
-          });
-          const data = (await res.json()) as { ok?: boolean; error?: string };
-          if (res.ok && data.ok) {
-            phoneStatusNote = `Ringing ${profile.phoneNumber} right now…`;
-            setBanner(`Calling ${profile.phoneNumber} for ${placeLabel}.`);
-          } else if (data.error) {
-            phoneStatusNote = data.error;
-          }
-        } catch {
-          phoneStatusNote = null;
-        }
-      } else {
-        phoneStatusNote = 'Add your phone number in Profile so Limit can ring your phone too.';
-      }
+      const initialNote = profile?.phoneNumber
+        ? `Dialing ${profile.phoneNumber}…`
+        : 'Add your phone number in Profile so Limit can ring your phone too.';
 
       setActiveModal({
         zone: { ...zone, name: placeLabel },
         targetPoint,
         distanceMeters,
         openingLine,
-        phoneStatusNote,
+        phoneStatusNote: initialNote,
         strikeLevel
       });
       triggeringRef.current = false;
+
+      if (!profile?.phoneNumber) return;
+
+      try {
+        const res = await fetch('/api/calls/trigger', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            zoneId: zone.id,
+            place: placeLabel,
+            address: zone.address,
+            distanceMeters,
+            reason: zone.reason,
+            openingLine
+          })
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          provider?: string;
+          providerCallId?: string;
+          error?: string;
+        };
+        if (res.ok && data.ok) {
+          const note = `Dialed ${profile.phoneNumber} — waiting for carrier ring…`;
+          setActiveModal((prev) => (prev ? { ...prev, phoneStatusNote: note } : prev));
+          setBanner(note);
+          if (data.provider === 'twilio' && data.providerCallId) {
+            void pollPhoneCallStatus(data.providerCallId, profile.phoneNumber, (liveMsg) => {
+              setActiveModal((prev) => (prev ? { ...prev, phoneStatusNote: liveMsg } : prev));
+              setBanner(liveMsg);
+            });
+          }
+        } else if (data.error) {
+          setActiveModal((prev) =>
+            prev ? { ...prev, phoneStatusNote: data.error || null } : prev
+          );
+          setBanner(data.error);
+        }
+      } catch {
+        setActiveModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                phoneStatusNote: 'Could not reach your phone just now. Continuing in-app call.'
+              }
+            : prev
+        );
+      }
     },
     [openingTemplate, profile?.phoneNumber]
   );

@@ -243,6 +243,7 @@ export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ pro
   const form = new URLSearchParams();
   form.set('To', input.phoneNumber);
   form.set('From', from);
+  form.set('Timeout', '30');
 
   if (hasPublicWebhook) {
     const sig = signTwilioToken(ctx.id);
@@ -255,19 +256,35 @@ export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ pro
   }
 
   const auth = Buffer.from(`${sid}:${token}`).toString('base64');
-  const response = await fetch(
-    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${auth}`,
-        'Content-Type': 'application/x-www-form-urlencoded'
-      },
-      body: form.toString(),
-      signal: AbortSignal.timeout(15_000),
-      cache: 'no-store'
+  let response: Response | null = null;
+  let lastNetworkErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      response = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${auth}`,
+            'Content-Type': 'application/x-www-form-urlencoded'
+          },
+          body: form.toString(),
+          signal: AbortSignal.timeout(12_000),
+          cache: 'no-store'
+        }
+      );
+      if (response.status < 500) break;
+    } catch (err) {
+      lastNetworkErr = err;
     }
-  );
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
+  }
+
+  if (!response) {
+    throw lastNetworkErr instanceof Error
+      ? lastNetworkErr
+      : new Error('Twilio API unreachable');
+  }
 
   const data = (await response.json()) as { sid?: string; message?: string };
   if (!response.ok || !data.sid) {
@@ -275,6 +292,41 @@ export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ pro
   }
 
   return { providerCallId: data.sid };
+}
+
+export async function getTwilioCallStatus(callSid: string): Promise<{
+  status: string;
+  duration: number;
+  forwardedFrom: string | null;
+}> {
+  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+  const token = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+  if (!sid || !token) {
+    throw new Error('Twilio credentials missing');
+  }
+  const auth = Buffer.from(`${sid}:${token}`).toString('base64');
+  const res = await fetch(
+    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(callSid)}.json`,
+    {
+      headers: { Authorization: `Basic ${auth}` },
+      signal: AbortSignal.timeout(6000),
+      cache: 'no-store'
+    }
+  );
+  const data = (await res.json()) as {
+    status?: string;
+    duration?: string;
+    forwarded_from?: string | null;
+    message?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.message || `Status fetch failed (${res.status})`);
+  }
+  return {
+    status: data.status || 'unknown',
+    duration: Number(data.duration || 0),
+    forwardedFrom: data.forwarded_from || null
+  };
 }
 
 /**

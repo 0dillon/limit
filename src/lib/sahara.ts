@@ -1,8 +1,8 @@
 import 'server-only';
 
 const SAHARA_TTS_URL = 'https://infer.voice.intron.io/tts/v1/generate';
-const GENERATE_TIMEOUT_MS = 35_000;
-const DOWNLOAD_TIMEOUT_MS = 20_000;
+const GENERATE_TIMEOUT_MS = 12_000;
+const DOWNLOAD_TIMEOUT_MS = 8_000;
 const CACHE_LIMIT = 250;
 
 const wavCache = new Map<string, Buffer>();
@@ -76,11 +76,21 @@ export async function generateSaharaWav(text: string, options: SaharaOptions = {
   const cached = wavCache.get(cacheKey);
   if (cached) return cached;
 
-  let wav: Buffer;
-  try {
-    wav = await synthesizeOnce(key, text, accent, gender);
-  } catch {
-    wav = await synthesizeOnce(key, text, accent, gender);
+  let wav: Buffer | null = null;
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      wav = await synthesizeOnce(key, text, accent, gender);
+      break;
+    } catch (err) {
+      lastError = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+  }
+  if (!wav) {
+    throw lastError instanceof Error ? lastError : new Error('Sahara TTS unavailable');
   }
 
   if (wavCache.size >= CACHE_LIMIT) {

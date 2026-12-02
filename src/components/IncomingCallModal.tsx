@@ -7,7 +7,12 @@ import BlurText from '@/components/BlurText';
 import RetroWindowHeader from '@/components/RetroWindowHeader';
 import SlideToConfirm from '@/components/kokonutui/slide-to-confirm';
 import { formatDistance } from '@/lib/geo';
-import { speakBrowserFallback, startRingtone } from '@/lib/ringtone';
+import {
+  primeBrowserSpeech,
+  SILENT_WAV_DATA_URI,
+  speakBrowserFallback,
+  startRingtone
+} from '@/lib/ringtone';
 import type { BannedZone, TranscriptTurn } from '@/types/location';
 
 type CallSessionProps = {
@@ -184,29 +189,42 @@ export default function IncomingCallModal({
     openingWavPromiseRef.current = fetchVoiceWav(openingLine);
   }, [fetchVoiceWav, openingLine]);
 
-  const playBlob = useCallback((blob: Blob, gen: number) => {
-    return new Promise<void>((resolve) => {
-      const url = URL.createObjectURL(blob);
-      const el = new Audio(url);
-      el.muted = mutedRef.current;
-      audioRef.current = el;
-      const done = () => {
-        URL.revokeObjectURL(url);
-        if (audioRef.current === el) audioRef.current = null;
-        resolve();
-      };
-      el.addEventListener('ended', done, { once: true });
-      el.addEventListener('error', done, { once: true });
-      el.addEventListener(
-        'pause',
-        () => {
-          if (gen !== generationRef.current) done();
-        },
-        { once: true }
-      );
-      el.play().catch(done);
-    });
-  }, []);
+  const playBlob = useCallback(
+    (blob: Blob, gen: number, textForFallback: string) => {
+      return new Promise<boolean>((resolve) => {
+        const url = URL.createObjectURL(blob);
+        const el = audioRef.current ?? new Audio();
+        audioRef.current = el;
+        el.pause();
+        el.onended = null;
+        el.onerror = null;
+        el.src = url;
+        el.muted = mutedRef.current;
+
+        const finish = (played: boolean) => {
+          el.onended = null;
+          el.onerror = null;
+          URL.revokeObjectURL(url);
+          resolve(played);
+        };
+
+        el.onended = () => finish(true);
+        el.onerror = () => finish(false);
+        el.onpause = () => {
+          if (gen !== generationRef.current) finish(true);
+        };
+
+        el.play().catch(async () => {
+          finish(false);
+          if (!mutedRef.current && gen === generationRef.current) {
+            setStatusLine('Browser muted auto-audio — using speech fallback (or tap Replay).');
+            await speakBrowserFallback(textForFallback);
+          }
+        });
+      });
+    },
+    []
+  );
 
   const drainQueue = useCallback(async () => {
     playingRef.current = true;
@@ -216,9 +234,10 @@ export default function IncomingCallModal({
       const next = queueRef.current.shift()!;
       const blob = await next.promise;
       if (gen !== generationRef.current) break;
-      if (blob) {
-        await playBlob(blob, gen);
+      if (blob && blob.size > 100) {
+        await playBlob(blob, gen, next.text);
       } else if (!mutedRef.current) {
+        setStatusLine('Using device voice (Sahara audio unavailable).');
         await speakBrowserFallback(next.text);
       }
     }
@@ -238,17 +257,37 @@ export default function IncomingCallModal({
     [drainQueue, fetchVoiceWav]
   );
 
+  const primeAudioSynchronously = useCallback(() => {
+    try {
+      const el = audioRef.current ?? new Audio();
+      audioRef.current = el;
+      el.src = SILENT_WAV_DATA_URI;
+      el.muted = false;
+      void el.play().catch(() => {});
+    } catch {
+      // Ignore if blocked
+    }
+    primeBrowserSpeech();
+  }, []);
+
   const handleAnswer = async () => {
+    // Synchronously unlock both HTMLAudioElement & SpeechSynthesis inside user gesture!
+    primeAudioSynchronously();
     stopRingRef.current?.();
     const initial: TranscriptTurn[] = [{ role: 'guard', text: openingLine }];
     setPhase('active');
     setLines(initial);
     historyRef.current = [{ role: 'assistant', content: openingLine }];
-    const maybeId = await onAnswered();
-    if (typeof maybeId === 'string') {
-      logIdRef.current = maybeId;
-    }
     speakText(openingLine, openingWavPromiseRef.current);
+
+    try {
+      const maybeId = await onAnswered();
+      if (typeof maybeId === 'string') {
+        logIdRef.current = maybeId;
+      }
+    } catch {
+      // Logging error shouldn't interrupt call audio
+    }
   };
 
   const handleDecline = () => {
@@ -581,6 +620,7 @@ export default function IncomingCallModal({
                     type="button"
                     className="ui-btn min-h-9 px-3 text-xs"
                     onClick={() => {
+                      primeAudioSynchronously();
                       const lastGuard = [...lines].reverse().find((l) => l.role === 'guard');
                       if (lastGuard?.text) speakText(lastGuard.text);
                     }}

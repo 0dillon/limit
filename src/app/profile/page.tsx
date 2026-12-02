@@ -8,7 +8,12 @@ import BlurText from '@/components/BlurText';
 import IncomingCallModal from '@/components/IncomingCallModal';
 import RetroWindowHeader from '@/components/RetroWindowHeader';
 import { mapProfile, type ProfileRow } from '@/lib/mappers';
-import { speakBrowserFallback } from '@/lib/ringtone';
+import {
+  pollPhoneCallStatus,
+  primeBrowserSpeech,
+  SILENT_WAV_DATA_URI,
+  speakBrowserFallback
+} from '@/lib/ringtone';
 import { DEFAULT_OPENING_TEMPLATE, type BannedZone, type UserProfile } from '@/types/location';
 
 const TEST_SPOT: BannedZone = {
@@ -121,10 +126,15 @@ export default function ProfilePage() {
 
   const handleTestVoice = async () => {
     const sample = openingTemplate.replaceAll('{place}', 'Chicken Republic');
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
+    const el = audioRef.current ?? new Audio();
+    audioRef.current = el;
+    el.pause();
+    el.onended = null;
+    el.onerror = null;
+    el.src = SILENT_WAV_DATA_URI;
+    void el.play().catch(() => {});
+    primeBrowserSpeech();
+
     setPreviewing(true);
     try {
       const res = await fetch('/api/voice/tts', {
@@ -135,19 +145,16 @@ export default function ProfilePage() {
       if (res.ok) {
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
-        const audio = new Audio(url);
-        audioRef.current = audio;
-        audio.onended = () => {
+        el.src = url;
+        el.onended = () => {
           URL.revokeObjectURL(url);
-          audioRef.current = null;
           setPreviewing(false);
         };
-        audio.onerror = () => {
+        el.onerror = () => {
           URL.revokeObjectURL(url);
-          audioRef.current = null;
           setPreviewing(false);
         };
-        await audio.play();
+        await el.play();
         return;
       }
     } catch {
@@ -184,9 +191,17 @@ export default function ProfilePage() {
           openingLine: openingTemplate.replaceAll('{place}', 'Chicken Republic')
         })
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        provider?: string;
+        providerCallId?: string;
+        error?: string;
+      };
       if (res.ok && data.ok) {
-        setNotice(`Calling ${phoneNumber} now.`);
+        setNotice(`Dialed ${phoneNumber} — waiting for carrier ring…`);
+        if (data.provider === 'twilio' && data.providerCallId) {
+          void pollPhoneCallStatus(data.providerCallId, phoneNumber, (msg) => setNotice(msg));
+        }
       } else {
         setModalPhoneNote(data.error || 'Starting live in-app call instead.');
         setShowTestModal(true);
