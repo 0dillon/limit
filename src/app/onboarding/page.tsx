@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { Search, Volume2 } from 'lucide-react';
 import RetroWindowHeader from '@/components/RetroWindowHeader';
 import Stepper, { Step } from '@/components/Stepper';
+import { getBestBrowserLocation } from '@/lib/browser-location';
 import { speakBrowserFallback } from '@/lib/ringtone';
 import { DEFAULT_OPENING_TEMPLATE } from '@/types/location';
 
@@ -40,11 +41,19 @@ export default function OnboardingPage() {
     setSearching(true);
     setError('');
     try {
-      const res = await fetch(
-        `https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(query.trim())}`
-      );
+      const res = await fetch(`/api/places/search?q=${encodeURIComponent(query.trim())}`);
       if (!res.ok) throw new Error('Search failed');
-      setResults((await res.json()) as SearchResult[]);
+      const data = (await res.json()) as {
+        results?: Array<{ name: string; address: string; lat: number; lng: number }>;
+      };
+      setResults(
+        (data.results ?? []).map((item, idx) => ({
+          place_id: idx + 1,
+          display_name: item.address && item.address !== item.name ? `${item.name}, ${item.address}` : item.name,
+          lat: String(item.lat),
+          lon: String(item.lng)
+        }))
+      );
     } catch {
       setError('Could not search places right now. You can add one on the map next.');
     } finally {
@@ -52,15 +61,18 @@ export default function OnboardingPage() {
     }
   };
 
-  const useCurrentGpsAsSpot = () => {
-    if (!('geolocation' in navigator)) return;
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-        if (!placeName.trim()) setPlaceName('My Temptation Spot');
-      },
-      () => setError('Allow location access or search for an address above.')
-    );
+  const useCurrentGpsAsSpot = async () => {
+    setError('');
+    try {
+      const res = await getBestBrowserLocation();
+      setCoords(res.point);
+      if (!placeName.trim()) setPlaceName('My Temptation Spot');
+    } catch (err) {
+      setError(
+        (err as { message?: string })?.message ||
+          'Allow location access or search for an address above.'
+      );
+    }
   };
 
   const previewVoice = async () => {
@@ -102,13 +114,29 @@ export default function OnboardingPage() {
       });
 
       if (aiPrompt.trim() && !coords) {
+        let center = { lat: 6.4281, lng: 3.4219 };
+        try {
+          center = (await getBestBrowserLocation()).point;
+        } catch {
+          try {
+            const locRes = await fetch('/api/places/locate');
+            if (locRes.ok) {
+              const locData = (await locRes.json()) as { ok?: boolean; lat?: number; lng?: number };
+              if (locData.ok && typeof locData.lat === 'number' && typeof locData.lng === 'number') {
+                center = { lat: locData.lat, lng: locData.lng };
+              }
+            }
+          } catch {
+            // Keep default fallback
+          }
+        }
         await fetch('/api/rules/ai', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             prompt: aiPrompt.trim(),
-            lat: 6.4281,
-            lng: 3.4219,
+            lat: center.lat,
+            lng: center.lng,
             radiusMeters,
             reason: reason.trim() || undefined
           })

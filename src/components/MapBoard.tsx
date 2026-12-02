@@ -5,13 +5,17 @@ import L from 'leaflet';
 import type { BannedZone, GeoPoint, ProximityResult } from '@/types/location';
 import { formatDistance } from '@/lib/geo';
 
+type FocusTarget = GeoPoint & { zoom?: number };
+
 type MapBoardProps = {
   userPosition: GeoPoint;
+  locationSource?: 'pending' | 'gps' | 'ip' | 'manual' | 'demo';
+  accuracyMeters?: number | null;
   zones: BannedZone[];
   results: ProximityResult[];
   warningBufferMeters: number;
   draftPoint: GeoPoint | null;
-  focusPoint: GeoPoint | null;
+  focusPoint: FocusTarget | null;
   clickMode: 'ban' | 'move';
   onMapClick: (point: GeoPoint) => void;
   onCenterChange?: (point: GeoPoint) => void;
@@ -19,6 +23,8 @@ type MapBoardProps = {
 
 export default function MapBoard({
   userPosition,
+  locationSource = 'gps',
+  accuracyMeters = null,
   zones,
   results,
   warningBufferMeters,
@@ -108,7 +114,8 @@ export default function MapBoard({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !focusPoint) return;
-    map.flyTo([focusPoint.lat, focusPoint.lng], Math.max(map.getZoom(), 17), { duration: 0.45 });
+    const targetZoom = focusPoint.zoom ?? Math.max(map.getZoom(), 16);
+    map.flyTo([focusPoint.lat, focusPoint.lng], targetZoom, { duration: 0.45 });
   }, [focusPoint]);
 
   useEffect(() => {
@@ -180,16 +187,36 @@ export default function MapBoard({
       L.marker([draftPoint.lat, draftPoint.lng], { icon: draftIcon }).addTo(group);
     }
 
-    const userIcon = L.divIcon({
-      className: 'limit-user-pin',
-      html: `<div style="width:18px;height:18px;border-radius:999px;background:#3b82f6;border:3px solid #ffffff;box-shadow:0 0 0 4px rgba(59,130,246,0.35);"></div>`,
-      iconSize: [18, 18],
-      iconAnchor: [9, 9]
-    });
-    L.marker([userPosition.lat, userPosition.lng], { icon: userIcon })
-      .bindTooltip('You', { direction: 'top', offset: [0, -10] })
-      .addTo(group);
-  }, [zones, results, warningBufferMeters, draftPoint, userPosition]);
+    if (locationSource !== 'pending') {
+      if (locationSource === 'gps' && accuracyMeters && accuracyMeters > 10 && accuracyMeters <= 600) {
+        L.circle([userPosition.lat, userPosition.lng], {
+          radius: accuracyMeters,
+          color: '#2563eb',
+          weight: 1,
+          dashArray: '4 4',
+          fillColor: '#3b82f6',
+          fillOpacity: 0.08
+        }).addTo(group);
+      }
+
+      const labelBySource: Record<string, string> = {
+        gps: accuracyMeters ? `You (±${accuracyMeters} m)` : 'You (GPS)',
+        ip: 'Approx city area',
+        manual: 'You (manual pin)',
+        demo: 'You (demo walk)'
+      };
+      const isApprox = locationSource === 'ip';
+      const userIcon = L.divIcon({
+        className: 'limit-user-pin',
+        html: `<div style="width:18px;height:18px;border-radius:999px;background:${isApprox ? '#64748b' : '#2563eb'};border:3px solid #ffffff;box-shadow:0 0 0 4px ${isApprox ? 'rgba(100,116,139,0.28)' : 'rgba(37,99,235,0.35)'};"></div>`,
+        iconSize: [18, 18],
+        iconAnchor: [9, 9]
+      });
+      L.marker([userPosition.lat, userPosition.lng], { icon: userIcon })
+        .bindTooltip(labelBySource[locationSource] || 'You', { direction: 'top', offset: [0, -10] })
+        .addTo(group);
+    }
+  }, [zones, results, warningBufferMeters, draftPoint, userPosition, locationSource, accuracyMeters]);
 
   return (
     <div className="relative h-full w-full">

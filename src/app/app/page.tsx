@@ -2,11 +2,22 @@
 
 import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Crosshair, Footprints, LocateFixed, PhoneCall, RefreshCw, Sparkles, X } from 'lucide-react';
+import {
+  Crosshair,
+  Footprints,
+  LocateFixed,
+  MapPin,
+  PhoneCall,
+  RefreshCw,
+  Search,
+  Sparkles,
+  X
+} from 'lucide-react';
 import AppNav from '@/components/AppNav';
 import IncomingCallModal from '@/components/IncomingCallModal';
 import RetroWindowHeader from '@/components/RetroWindowHeader';
 import HoldButton from '@/components/kokonutui/hold-button';
+import { getBestBrowserLocation, watchBestBrowserLocation } from '@/lib/browser-location';
 import {
   buildOpeningLine,
   evaluateZones,
@@ -32,6 +43,10 @@ type ActiveModalState = {
   phoneStatusNote: string | null;
 };
 
+type LocationSource = 'pending' | 'gps' | 'ip' | 'manual' | 'demo';
+type FocusTarget = GeoPoint & { zoom?: number };
+type PlaceHit = { name: string; address: string; lat: number; lng: number };
+
 const AI_EXAMPLES = [
   'Block all fast food restaurants',
   'Block all bars and clubs',
@@ -46,9 +61,16 @@ export default function GuardMapPage() {
   const [loading, setLoading] = useState(true);
 
   const [position, setPosition] = useState<GeoPoint>(DEFAULT_CENTER);
+  const [locationSource, setLocationSource] = useState<LocationSource>('pending');
+  const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
+  const [locating, setLocating] = useState(false);
   const [demoWalk, setDemoWalk] = useState(false);
   const [clickMode, setClickMode] = useState<'ban' | 'move'>('ban');
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
+
+  const [placeQuery, setPlaceQuery] = useState('');
+  const [searchingPlaces, setSearchingPlaces] = useState(false);
+  const [placeHits, setPlaceHits] = useState<PlaceHit[]>([]);
 
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiBuilding, setAiBuilding] = useState(false);
@@ -59,16 +81,18 @@ export default function GuardMapPage() {
   const [reason, setReason] = useState('');
   const [radiusMeters, setRadiusMeters] = useState(200);
   const [savingZone, setSavingZone] = useState(false);
-  const [focusPoint, setFocusPoint] = useState<GeoPoint | null>(null);
+  const [focusPoint, setFocusPoint] = useState<FocusTarget | null>(null);
 
   const [activeModal, setActiveModal] = useState<ActiveModalState | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const triggeringRef = useRef(false);
   const hasGpsFixRef = useRef(false);
+  const locationSourceRef = useRef<LocationSource>('pending');
   const mapCenterRef = useRef<GeoPoint>(DEFAULT_CENTER);
   const mapClickSeqRef = useRef(0);
   const nameEditedRef = useRef(false);
+  locationSourceRef.current = locationSource;
 
   const loadAccountData = useCallback(async () => {
     try {
@@ -81,8 +105,8 @@ export default function GuardMapPage() {
         const zData = (await zonesRes.json()) as { zones: ZoneRow[] };
         const mapped = zData.zones.map(mapZone);
         setZones(mapped);
-        if (mapped[0] && !hasGpsFixRef.current) {
-          setFocusPoint({ lat: mapped[0].lat, lng: mapped[0].lng });
+        if (mapped[0] && locationSourceRef.current === 'pending') {
+          setFocusPoint({ lat: mapped[0].lat, lng: mapped[0].lng, zoom: 15 });
         }
       }
     } finally {
@@ -94,31 +118,55 @@ export default function GuardMapPage() {
     void loadAccountData();
   }, [loadAccountData]);
 
-  useEffect(() => {
-    if (demoWalk) return;
-    if (typeof window === 'undefined' || !('geolocation' in navigator)) {
-      setGpsStatus('Enable location access or turn on Demo walk below.');
-      return;
-    }
+  const pauseLiveWatch = demoWalk || locationSource === 'manual';
 
-    const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        if (!hasGpsFixRef.current) {
-          setFocusPoint(next);
-        }
+  useEffect(() => {
+    if (pauseLiveWatch) return;
+
+    let cancelled = false;
+    const stopWatch = watchBestBrowserLocation(
+      (res) => {
+        if (cancelled) return;
+        const firstGps = !hasGpsFixRef.current;
         hasGpsFixRef.current = true;
-        setPosition(next);
+        locationSourceRef.current = 'gps';
+        setLocationSource('gps');
+        setGpsAccuracy(res.accuracyMeters);
+        setPosition(res.point);
         setGpsStatus(null);
+        if (firstGps) {
+          setFocusPoint({ lat: res.point.lat, lng: res.point.lng, zoom: 16 });
+        }
       },
-      () => {
-        setGpsStatus('Location paused. Pan map to your area or use Demo walk.');
-      },
-      { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+      (err) => {
+        if (cancelled || hasGpsFixRef.current) return;
+        setGpsStatus(err.message);
+      }
     );
 
-    return () => navigator.geolocation.clearWatch(watchId);
-  }, [demoWalk]);
+    const ipTimer = setTimeout(() => {
+      if (cancelled || locationSourceRef.current !== 'pending') return;
+      void fetch('/api/places/locate')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { ok?: boolean; lat?: number; lng?: number; label?: string } | null) => {
+          if (cancelled || !data?.ok || typeof data.lat !== 'number' || typeof data.lng !== 'number') return;
+          if (locationSourceRef.current !== 'pending') return;
+          const approx = { lat: data.lat, lng: data.lng };
+          locationSourceRef.current = 'ip';
+          setLocationSource('ip');
+          setPosition(approx);
+          setFocusPoint({ ...approx, zoom: 13 });
+          setGpsStatus((prev) => prev ?? `Approx area: ${data.label || 'network IP'}. Tap My location for GPS or Set pin.`);
+        })
+        .catch(() => {});
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(ipTimer);
+      stopWatch();
+    };
+  }, [pauseLiveWatch]);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 5000);
@@ -199,12 +247,15 @@ export default function GuardMapPage() {
     [openingTemplate, profile?.phoneNumber]
   );
 
+  const hasTrustedPosition =
+    locationSource === 'gps' || locationSource === 'manual' || demoWalk;
+
   useEffect(() => {
-    if (loading || activeModal) return;
+    if (loading || activeModal || !hasTrustedPosition) return;
     const candidate = findTriggerCandidate(results);
     if (!candidate) return;
     void triggerCall(candidate.zone, candidate.distanceMeters, candidate.matchedPlaceName);
-  }, [loading, results, activeModal, triggerCall]);
+  }, [loading, results, activeModal, hasTrustedPosition, triggerCall]);
 
   const handleAiBlock = async (e?: React.FormEvent, overridePrompt?: string) => {
     if (e) e.preventDefault();
@@ -212,7 +263,7 @@ export default function GuardMapPage() {
     if (!raw || aiBuilding) return;
     setAiBuilding(true);
     setBanner(null);
-    const searchCenter = hasGpsFixRef.current || demoWalk ? position : mapCenterRef.current;
+    const searchCenter = locationSource !== 'pending' ? position : mapCenterRef.current;
     try {
       const res = await fetch('/api/rules/ai', {
         method: 'POST',
@@ -253,7 +304,7 @@ export default function GuardMapPage() {
 
   const handleRefreshCategory = async (zoneId: string) => {
     setRefreshingId(zoneId);
-    const searchCenter = hasGpsFixRef.current || demoWalk ? position : mapCenterRef.current;
+    const searchCenter = locationSource !== 'pending' ? position : mapCenterRef.current;
     try {
       const res = await fetch('/api/rules/ai', {
         method: 'POST',
@@ -277,8 +328,19 @@ export default function GuardMapPage() {
   };
 
   const handleMapClick = async (point: GeoPoint) => {
-    if (demoWalk && clickMode === 'move') {
+    if (clickMode === 'move') {
       setPosition(point);
+      setGpsAccuracy(null);
+      if (demoWalk) {
+        locationSourceRef.current = 'demo';
+        setLocationSource('demo');
+      } else {
+        locationSourceRef.current = 'manual';
+        setLocationSource('manual');
+        setClickMode('ban');
+        setGpsStatus(null);
+        setBanner('Your location pin updated manually. Tap My location anytime to switch back to GPS.');
+      }
       return;
     }
 
@@ -346,15 +408,45 @@ export default function GuardMapPage() {
     }
   };
 
-  const handleRecenter = () => {
-    if (!('geolocation' in navigator)) return;
+  const handleRecenter = async () => {
     setDemoWalk(false);
-    navigator.geolocation.getCurrentPosition((pos) => {
-      const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-      setPosition(next);
-      setFocusPoint(next);
+    setClickMode('ban');
+    setLocating(true);
+    setGpsStatus('Finding your GPS location…');
+    try {
+      const res = await getBestBrowserLocation();
+      hasGpsFixRef.current = true;
+      locationSourceRef.current = 'gps';
+      setLocationSource('gps');
+      setGpsAccuracy(res.accuracyMeters);
+      setPosition(res.point);
+      setFocusPoint({ ...res.point, zoom: 16 });
       setGpsStatus(null);
-    });
+    } catch (err) {
+      const msg = (err as { message?: string })?.message || 'Could not lock your location.';
+      setGpsStatus(msg);
+    } finally {
+      setLocating(false);
+    }
+  };
+
+  const handlePlaceSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = placeQuery.trim();
+    if (q.length < 2 || searchingPlaces) return;
+    setSearchingPlaces(true);
+    try {
+      const center = locationSource !== 'pending' ? position : mapCenterRef.current;
+      const res = await fetch(
+        `/api/places/search?q=${encodeURIComponent(q)}&lat=${center.lat}&lng=${center.lng}`
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { results?: PlaceHit[] };
+        setPlaceHits(data.results ?? []);
+      }
+    } finally {
+      setSearchingPlaces(false);
+    }
   };
 
   const logInAppCall = async (
@@ -406,17 +498,33 @@ export default function GuardMapPage() {
           <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-3">
           <div className="crt-screen flex items-center justify-between gap-3 px-3.5 py-3">
             <div className="min-w-0">
-              <p className="pixel crt-muted m-0 text-[10px] font-semibold">
-                {closest?.zone.active && closest.status === 'breached'
-                  ? 'Too close'
-                  : 'Nearest spot'}
-              </p>
+              <div className="flex items-center gap-2">
+                <p className="pixel crt-muted m-0 text-[10px] font-semibold">
+                  {hasTrustedPosition && closest?.zone.active && closest.status === 'breached'
+                    ? 'Too close'
+                    : 'Nearest spot'}
+                </p>
+                <span className="mono crt-muted text-[10px]">
+                  ·{' '}
+                  {locationSource === 'gps'
+                    ? gpsAccuracy
+                      ? `GPS ±${gpsAccuracy}m`
+                      : 'GPS'
+                    : locationSource === 'manual'
+                      ? 'Manual pin'
+                      : locationSource === 'demo'
+                        ? 'Demo walk'
+                        : locationSource === 'ip'
+                          ? 'Approx IP'
+                          : 'Locating…'}
+                </span>
+              </div>
               <p className="mono m-0 mt-1 truncate text-sm font-bold">
                 {closest ? closest.matchedPlaceName || closest.zone.name : 'No spots yet'}
               </p>
             </div>
             <span className="pixel crt-amber shrink-0 text-sm font-bold">
-              {closest ? formatDistance(closest.distanceMeters) : '-- m'}
+              {closest && locationSource !== 'pending' ? formatDistance(closest.distanceMeters) : '-- m'}
             </span>
           </div>
 
@@ -660,38 +768,137 @@ export default function GuardMapPage() {
             )}
           </div>
 
-          <div className="mt-auto flex items-center justify-between gap-2 border-t border-ink pt-3">
+          <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-ink pt-3">
             <button
               type="button"
-              className={`ui-btn min-h-9 px-3.5 text-xs ${
+              className={`ui-btn min-h-9 px-3 text-xs ${
                 demoWalk ? 'bg-ink crt-amber [box-shadow:var(--shadow-recessed)]' : ''
               }`}
               onClick={() => {
                 setDemoWalk((prev) => {
                   const next = !prev;
                   setClickMode(next ? 'move' : 'ban');
+                  locationSourceRef.current = next ? 'demo' : hasGpsFixRef.current ? 'gps' : 'ip';
+                  setLocationSource(locationSourceRef.current);
                   return next;
                 });
               }}
             >
               <Footprints className="h-3.5 w-3.5" />
-              {demoWalk ? 'Exit demo walk' : 'Demo walk'}
+              {demoWalk ? 'Exit demo' : 'Demo walk'}
             </button>
-            <button type="button" className="ui-btn min-h-9 px-3.5 text-xs" onClick={handleRecenter}>
-              <LocateFixed className="h-3.5 w-3.5" />
-              My location
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className={`ui-btn min-h-9 px-3 text-xs ${
+                  !demoWalk && clickMode === 'move'
+                    ? 'bg-ink crt-amber [box-shadow:var(--shadow-recessed)]'
+                    : ''
+                }`}
+                onClick={() => {
+                  setDemoWalk(false);
+                  setClickMode((prev) => (prev === 'move' ? 'ban' : 'move'));
+                }}
+              >
+                <MapPin className="h-3.5 w-3.5" />
+                {!demoWalk && clickMode === 'move' ? 'Tap map now' : 'Set my pin'}
+              </button>
+              <button
+                type="button"
+                className="ui-btn min-h-9 px-3 text-xs"
+                disabled={locating}
+                onClick={() => void handleRecenter()}
+              >
+                <LocateFixed className="h-3.5 w-3.5" />
+                {locating ? 'Locating…' : 'My location'}
+              </button>
+            </div>
           </div>
           </div>
         </aside>
 
         <section
           aria-label="Blocked spots map"
-          className="retro-panel relative isolate z-0 order-1 flex h-[400px] flex-col overflow-hidden md:order-2 md:h-[calc(100dvh-100px)]"
+          className="retro-panel relative isolate z-0 order-1 flex h-[440px] flex-col overflow-hidden md:order-2 md:h-[calc(100dvh-100px)]"
         >
           <RetroWindowHeader title="Live map" />
+          <div className="relative border-b-2 border-ink bg-well px-3 py-2">
+            <form onSubmit={(e) => void handlePlaceSearch(e)} className="flex items-center gap-2">
+              <input
+                className="ui-input h-9 flex-1 text-xs"
+                value={placeQuery}
+                onChange={(e) => {
+                  setPlaceQuery(e.target.value);
+                  if (!e.target.value.trim()) setPlaceHits([]);
+                }}
+                placeholder="Jump to street, area, or spot (e.g. Ikeja, Opebi, Lekki)…"
+              />
+              <button
+                type="submit"
+                className="ui-btn h-9 shrink-0 px-3 text-xs"
+                disabled={searchingPlaces || placeQuery.trim().length < 2}
+              >
+                <Search className="h-3.5 w-3.5" />
+                {searchingPlaces ? 'Finding…' : 'Find'}
+              </button>
+            </form>
+            {placeHits.length > 0 && (
+              <div className="absolute inset-x-3 top-full z-[600] mt-1 divide-y divide-ink border-2 border-ink bg-tile [box-shadow:var(--shadow-hardware)]">
+                {placeHits.map((hit, idx) => (
+                  <div
+                    key={`${hit.lat}-${hit.lng}-${idx}`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                  >
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 text-left"
+                      onClick={() => {
+                        setFocusPoint({ lat: hit.lat, lng: hit.lng, zoom: 16 });
+                        setPlaceHits([]);
+                      }}
+                    >
+                      <span className="block truncate font-bold text-ink">{hit.name}</span>
+                      <span className="mono block truncate text-[11px] text-muted">{hit.address}</span>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        className="ui-btn min-h-7 px-2 text-[11px]"
+                        onClick={() => {
+                          locationSourceRef.current = 'manual';
+                          setLocationSource('manual');
+                          setGpsAccuracy(null);
+                          setPosition({ lat: hit.lat, lng: hit.lng });
+                          setFocusPoint({ lat: hit.lat, lng: hit.lng, zoom: 16 });
+                          setGpsStatus(null);
+                          setPlaceHits([]);
+                          setBanner(`Your location set to ${hit.name}.`);
+                        }}
+                      >
+                        I&apos;m here
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-primary min-h-7 px-2 text-[11px]"
+                        onClick={() => {
+                          setDraftPoint({ lat: hit.lat, lng: hit.lng });
+                          setDraftLabel(hit.address);
+                          setName(hit.name);
+                          nameEditedRef.current = true;
+                          setFocusPoint({ lat: hit.lat, lng: hit.lng, zoom: 17 });
+                          setPlaceHits([]);
+                        }}
+                      >
+                        Pin spot
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
           <div className="relative flex-1 overflow-hidden">
-          {demoWalk && (
+          {(demoWalk || clickMode === 'move') && (
             <div className="pointer-events-auto absolute left-14 top-3 z-[500]">
               <button
                 type="button"
@@ -699,7 +906,9 @@ export default function GuardMapPage() {
                 className="ui-btn min-h-8 px-3 text-xs"
               >
                 {clickMode === 'move'
-                  ? 'Demo walk: Tap map to move yourself'
+                  ? demoWalk
+                    ? 'Demo walk: Tap map to move yourself'
+                    : 'Tap anywhere on map to place your pin'
                   : 'Demo walk: Tap map to drop pin'}
               </button>
             </div>
@@ -720,8 +929,27 @@ export default function GuardMapPage() {
                 </div>
               )}
               {gpsStatus && (
-                <div className="crt-screen flex items-center justify-between gap-3 px-4 py-2 text-xs font-medium">
-                  <span className="mono">{gpsStatus}</span>
+                <div className="crt-screen flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs font-medium">
+                  <span className="mono min-w-0 flex-1">{gpsStatus}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      className="crt-amber border border-[var(--color-crt-border)] bg-black/40 px-2.5 py-1 text-[11px] font-bold hover:bg-black/70"
+                      onClick={() => void handleRecenter()}
+                    >
+                      Retry GPS
+                    </button>
+                    <button
+                      type="button"
+                      className="border border-[var(--color-crt-border)] bg-black/40 px-2.5 py-1 text-[11px] font-bold text-[var(--color-crt-text)] hover:bg-black/70"
+                      onClick={() => {
+                        setDemoWalk(false);
+                        setClickMode('move');
+                      }}
+                    >
+                      Set pin
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -729,6 +957,8 @@ export default function GuardMapPage() {
 
           <MapBoard
             userPosition={position}
+            locationSource={locationSource}
+            accuracyMeters={gpsAccuracy}
             zones={zones}
             results={results}
             warningBufferMeters={warningBufferMeters}

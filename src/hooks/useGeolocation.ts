@@ -1,11 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { getBestBrowserLocation, watchBestBrowserLocation } from '@/lib/browser-location';
 import type { GeoPoint } from '@/types/location';
 
 export type TrackingMode = 'sim' | 'live';
 
-// Default starting point (Victoria Island / Lagos) until GPS resolves or user moves pin
 const DEFAULT_SIM_POINT: GeoPoint = { lat: 6.4281, lng: 3.4219 };
 
 export function useGeolocation() {
@@ -16,59 +16,36 @@ export function useGeolocation() {
   const [geoError, setGeoError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (typeof window === 'undefined' || !('geolocation' in navigator)) {
-      if (mode === 'live') {
-        setGeoError('Geolocation is not supported in this browser.');
-      }
-      return;
-    }
-
     if (mode !== 'live') {
       setGeoError(null);
       return;
     }
 
-    const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        setLivePosition(next);
-        setSimPosition(next);
-        setAccuracyMeters(Math.round(pos.coords.accuracy));
+    return watchBestBrowserLocation(
+      (res) => {
+        setLivePosition(res.point);
+        setSimPosition(res.point);
+        setAccuracyMeters(res.accuracyMeters);
         setGeoError(null);
       },
       (err) => {
-        setGeoError(err.message || 'Location permission denied.');
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 3000,
-        timeout: 15000
+        setGeoError(err.message);
       }
     );
-
-    return () => {
-      navigator.geolocation.clearWatch(watchId);
-    };
   }, [mode]);
 
-  const locateOnce = useCallback(() => {
-    if (typeof window === 'undefined' || !('geolocation' in navigator)) {
-      setGeoError('Geolocation is not supported in this browser.');
-      return;
+  const locateOnce = useCallback(async () => {
+    setGeoError(null);
+    try {
+      const res = await getBestBrowserLocation();
+      setLivePosition(res.point);
+      setSimPosition(res.point);
+      setAccuracyMeters(res.accuracyMeters);
+      setGeoError(null);
+    } catch (err) {
+      const msg = (err as { message?: string })?.message || 'Could not fetch current position.';
+      setGeoError(msg);
     }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        setLivePosition(next);
-        setSimPosition(next);
-        setAccuracyMeters(Math.round(pos.coords.accuracy));
-        setGeoError(null);
-      },
-      (err) => {
-        setGeoError(err.message || 'Could not fetch current position.');
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    );
   }, []);
 
   const position = mode === 'live' ? livePosition ?? simPosition : simPosition;
