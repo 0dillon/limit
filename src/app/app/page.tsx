@@ -48,15 +48,6 @@ type ActiveModalState = {
   strikeLevel: number;
 };
 
-type RetreatPromiseState = {
-  zone: BannedZone;
-  targetPoint: GeoPoint;
-  logId: string | null;
-  strikeLevel: number;
-  secondsLeft: number;
-  unlockDistanceMeters: number;
-};
-
 type LockdownState = {
   zone: BannedZone;
   targetPoint: GeoPoint;
@@ -108,8 +99,8 @@ export default function GuardMapPage() {
   const [focusPoint, setFocusPoint] = useState<FocusTarget | null>(null);
 
   const [activeModal, setActiveModal] = useState<ActiveModalState | null>(null);
-  const [retreatPromise, setRetreatPromise] = useState<RetreatPromiseState | null>(null);
   const [lockdown, setLockdown] = useState<LockdownState | null>(null);
+  const [testLockZone, setTestLockZone] = useState<{ zone: BannedZone; targetPoint: GeoPoint } | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const triggeringRef = useRef(false);
@@ -357,28 +348,26 @@ export default function GuardMapPage() {
     locationSource === 'gps' || locationSource === 'manual' || demoWalk;
 
   useEffect(() => {
-    if (loading || activeModal || lockdown || retreatPromise || !hasTrustedPosition) return;
+    if (loading || activeModal || lockdown || !hasTrustedPosition) return;
     const candidate = findTriggerCandidate(results);
     if (!candidate) return;
     void triggerCall(candidate.zone, candidate.distanceMeters, candidate.matchedPlaceName, {
       targetPoint: candidate.matchedPoint ?? { lat: candidate.zone.lat, lng: candidate.zone.lng }
     });
-  }, [loading, results, activeModal, lockdown, retreatPromise, hasTrustedPosition, triggerCall]);
+  }, [loading, results, activeModal, lockdown, hasTrustedPosition, triggerCall]);
 
-  // Auto-unlock lockdown / clear retreat promise the instant GPS leaves the perimeter
+  // Auto-unlock lockdown the instant GPS/Demo/Manual pin moves outside the perimeter
   useEffect(() => {
-    const activeCheck = lockdown || retreatPromise;
-    if (!activeCheck || clearingRef.current) return;
-    const liveDist = Math.round(haversineMeters(position, activeCheck.targetPoint));
-    if (liveDist <= activeCheck.unlockDistanceMeters) return;
+    if (!lockdown || clearingRef.current) return;
+    const liveDist = Math.round(haversineMeters(position, lockdown.targetPoint));
+    if (liveDist <= lockdown.unlockDistanceMeters) return;
 
     clearingRef.current = true;
     const savedNaira = profile?.avgSpendNaira ?? 3500;
-    const targetZone = activeCheck.zone;
-    const targetLogId = activeCheck.logId;
-    const strikeLevel = activeCheck.strikeLevel;
+    const targetZone = lockdown.zone;
+    const targetLogId = lockdown.logId;
+    const strikeLevel = lockdown.strikeLevel;
     setLockdown(null);
-    setRetreatPromise(null);
 
     void reportOutcome({
       outcome: 'walked_away',
@@ -392,56 +381,33 @@ export default function GuardMapPage() {
         `Perimeter cleared (${formatDistance(liveDist)} away). Phone unlocked · Clean Escape logged (+₦${savedNaira.toLocaleString()} saved).`
       );
     });
-  }, [position, lockdown, retreatPromise, profile?.avgSpendNaira, reportOutcome]);
+  }, [position, lockdown, profile?.avgSpendNaira, reportOutcome]);
 
-  // Post-call promise countdown (if user hangs up and stays inside)
+  // Lockdown Strike 2 countdown ticker + trigger
+  const redialTick = lockdown && !activeModal ? lockdown.redialSecondsLeft : null;
   useEffect(() => {
-    if (!retreatPromise || activeModal) return;
-    const id = setInterval(() => {
-      setRetreatPromise((prev) => {
-        if (!prev) return null;
-        if (prev.secondsLeft > 1) {
-          return { ...prev, secondsLeft: prev.secondsLeft - 1 };
-        }
-        const liveDist = Math.round(haversineMeters(position, prev.targetPoint));
-        setLockdown({
-          zone: prev.zone,
-          targetPoint: prev.targetPoint,
-          mode: 'post_call_breach',
-          logId: prev.logId,
-          strikeLevel: 2,
-          redialSecondsLeft: null,
-          unlockDistanceMeters: prev.unlockDistanceMeters
-        });
-        void triggerCall(prev.zone, liveDist, prev.zone.name, {
-          strikeLevel: 2,
-          targetPoint: prev.targetPoint
-        });
-        return null;
-      });
-    }, 1000);
-    return () => clearInterval(id);
-  }, [retreatPromise, activeModal, position, triggerCall]);
+    if (redialTick === null) return;
+    if (redialTick > 0) {
+      const id = setTimeout(() => {
+        setLockdown((prev) =>
+          prev && prev.redialSecondsLeft !== null && prev.redialSecondsLeft > 0
+            ? { ...prev, redialSecondsLeft: prev.redialSecondsLeft - 1 }
+            : prev
+        );
+      }, 1000);
+      return () => clearTimeout(id);
+    }
 
-  // Lockdown Strike 2 auto-redial countdown
-  useEffect(() => {
-    if (!lockdown || lockdown.redialSecondsLeft === null || activeModal) return;
-    const id = setInterval(() => {
-      setLockdown((prev) => {
-        if (!prev || prev.redialSecondsLeft === null) return prev;
-        if (prev.redialSecondsLeft > 1) {
-          return { ...prev, redialSecondsLeft: prev.redialSecondsLeft - 1 };
-        }
-        const liveDist = Math.round(haversineMeters(position, prev.targetPoint));
-        void triggerCall(prev.zone, liveDist, prev.zone.name, {
-          strikeLevel: 2,
-          targetPoint: prev.targetPoint
-        });
-        return { ...prev, strikeLevel: 2, redialSecondsLeft: null };
-      });
-    }, 1000);
-    return () => clearInterval(id);
-  }, [lockdown, activeModal, position, triggerCall]);
+    if (!lockdown) return;
+    const liveDist = Math.round(haversineMeters(position, lockdown.targetPoint));
+    const snapZone = lockdown.zone;
+    const snapTarget = lockdown.targetPoint;
+    setLockdown((prev) => (prev ? { ...prev, strikeLevel: 2, redialSecondsLeft: null } : null));
+    void triggerCall(snapZone, liveDist, snapZone.name, {
+      strikeLevel: 2,
+      targetPoint: snapTarget
+    });
+  }, [redialTick, lockdown, position, triggerCall]);
 
   const handleAiBlock = async (e?: React.FormEvent, overridePrompt?: string) => {
     if (e) e.preventDefault();
@@ -1138,57 +1104,51 @@ export default function GuardMapPage() {
             </div>
           )}
 
-          {(retreatPromise || gpsStatus || banner) && (
+          {(banner || gpsStatus) && (
             <div className="absolute inset-x-4 bottom-4 z-[500] flex flex-col gap-2">
-              {retreatPromise && (
-                <div className="crt-screen flex flex-wrap items-center justify-between gap-2 border-2 border-ink px-4 py-3 text-xs [box-shadow:var(--shadow-hardware)]">
-                  <div className="min-w-0 flex-1">
-                    <p className="pixel crt-amber m-0 text-[10px]">
-                      PROMISE CHECK · {retreatPromise.secondsLeft}s TO LEAVE {retreatPromise.zone.name.toUpperCase()}
-                    </p>
-                    <p className="mono m-0 mt-1 text-[11px]">
-                      Currently{' '}
-                      {formatDistance(Math.round(haversineMeters(position, retreatPromise.targetPoint)))}{' '}
-                      away · walk past {formatDistance(retreatPromise.unlockDistanceMeters)} or phone locks.
-                    </p>
-                  </div>
-                  {demoWalk && (
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        className="border border-[var(--color-crt-border)] bg-black/50 px-2.5 py-1 text-[11px] font-bold text-[var(--color-crt-green)] hover:bg-black/80"
-                        onClick={() =>
-                          stepAwayFromTarget(
-                            retreatPromise.targetPoint,
-                            retreatPromise.unlockDistanceMeters
-                          )
-                        }
-                      >
-                        Step away (+80m)
-                      </button>
-                      <button
-                        type="button"
-                        className="border border-[var(--color-crt-border)] bg-black/50 px-2.5 py-1 text-[11px] font-bold text-[var(--color-amber)] hover:bg-black/80"
-                        onClick={() =>
-                          setRetreatPromise((prev) => (prev ? { ...prev, secondsLeft: 1 } : null))
-                        }
-                      >
-                        Stay inside (Lock)
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
               {banner && (
-                <div className="flex items-center justify-between gap-3 border-2 border-ink bg-tile px-4 py-2 text-xs font-semibold text-ink [box-shadow:var(--shadow-hardware)]">
-                  <span>{banner}</span>
-                  <button
-                    type="button"
-                    className="ui-btn min-h-8 px-3 text-xs"
-                    onClick={() => setBanner(null)}
-                  >
-                    Dismiss
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-2 border-ink bg-tile px-4 py-2 text-xs font-semibold text-ink [box-shadow:var(--shadow-hardware)]">
+                  <span className="min-w-0 flex-1">{banner}</span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {testLockZone && (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-danger min-h-8 px-3 text-xs"
+                        onClick={() => {
+                          const target = testLockZone.targetPoint;
+                          const insidePt = { lat: target.lat + 0.00005, lng: target.lng + 0.00005 };
+                          setDemoWalk(true);
+                          locationSourceRef.current = 'demo';
+                          setLocationSource('demo');
+                          setPosition(insidePt);
+                          setFocusPoint({ ...insidePt, zoom: 17 });
+                          setLockdown({
+                            zone: testLockZone.zone,
+                            targetPoint: target,
+                            mode: 'post_call_breach',
+                            logId: null,
+                            strikeLevel: 1,
+                            redialSecondsLeft: 15,
+                            unlockDistanceMeters: testLockZone.zone.radiusMeters + 15
+                          });
+                          setTestLockZone(null);
+                          setBanner(null);
+                        }}
+                      >
+                        Test lockdown here
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="ui-btn min-h-8 px-3 text-xs"
+                      onClick={() => {
+                        setBanner(null);
+                        setTestLockZone(null);
+                      }}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </div>
               )}
               {gpsStatus && (
@@ -1263,8 +1223,28 @@ export default function GuardMapPage() {
             const strike = activeModal.strikeLevel;
             const opening = activeModal.openingLine;
 
+            if (snappedDist <= unlockAt) {
+              setLockdown({
+                zone: snappedZone,
+                targetPoint: snappedTarget,
+                mode: 'ignored',
+                logId: null,
+                strikeLevel: strike,
+                redialSecondsLeft: strike === 1 ? 15 : null,
+                unlockDistanceMeters: unlockAt
+              });
+            } else {
+              setTestLockZone({ zone: snappedZone, targetPoint: snappedTarget });
+              setBanner(
+                `You are ${formatDistance(snappedDist)} away from ${snappedZone.name}. Tap "Test lockdown here" to simulate staying inside.`
+              );
+            }
+
             void logInAppCall(snappedZone, snappedDist, opening, 'declined', strike).then(
               (logId) => {
+                if (logId && snappedDist <= unlockAt) {
+                  setLockdown((prev) => (prev ? { ...prev, logId } : prev));
+                }
                 if (strike > 1 && snappedDist <= unlockAt) {
                   void reportOutcome({
                     outcome: 'relapse',
@@ -1274,27 +1254,9 @@ export default function GuardMapPage() {
                     strikeLevel: strike
                   }).then((alertRes) => {
                     if (alertRes?.smsSent) {
-                      setBanner(
-                        `Strike ${strike} ignored — Relapse logged & buddy SMS sent.`
-                      );
+                      setBanner(`Strike ${strike} ignored — Relapse logged & buddy SMS sent.`);
                     }
                   });
-                }
-                if (snappedDist <= unlockAt) {
-                  setRetreatPromise(null);
-                  setLockdown({
-                    zone: snappedZone,
-                    targetPoint: snappedTarget,
-                    mode: 'ignored',
-                    logId,
-                    strikeLevel: strike,
-                    redialSecondsLeft: strike === 1 ? 15 : null,
-                    unlockDistanceMeters: unlockAt
-                  });
-                } else {
-                  setBanner(
-                    'Call ignored. Turn on Demo walk -> Step inside to test perimeter phone lockdown.'
-                  );
                 }
               }
             );
@@ -1306,26 +1268,20 @@ export default function GuardMapPage() {
             const unlockAt = snappedZone.radiusMeters + 15;
             const strike = activeModal.strikeLevel;
             if (snappedDist <= unlockAt) {
-              if (strike > 1) {
-                setLockdown({
-                  zone: snappedZone,
-                  targetPoint: snappedTarget,
-                  mode: 'post_call_breach',
-                  logId,
-                  strikeLevel: strike,
-                  redialSecondsLeft: null,
-                  unlockDistanceMeters: unlockAt
-                });
-              } else {
-                setRetreatPromise({
-                  zone: snappedZone,
-                  targetPoint: snappedTarget,
-                  logId,
-                  strikeLevel: strike,
-                  secondsLeft: 20,
-                  unlockDistanceMeters: unlockAt
-                });
-              }
+              setLockdown({
+                zone: snappedZone,
+                targetPoint: snappedTarget,
+                mode: 'post_call_breach',
+                logId,
+                strikeLevel: strike,
+                redialSecondsLeft: strike === 1 ? 15 : null,
+                unlockDistanceMeters: unlockAt
+              });
+            } else {
+              setTestLockZone({ zone: snappedZone, targetPoint: snappedTarget });
+              setBanner(
+                `Call ended (${formatDistance(snappedDist)} away from ${snappedZone.name}). Tap "Test lockdown here" to preview the perimeter lock.`
+              );
             }
           }}
           onTranscriptUpdate={saveTranscript}
@@ -1342,12 +1298,12 @@ export default function GuardMapPage() {
           strikeLevel={lockdown.strikeLevel}
           redialSecondsLeft={lockdown.redialSecondsLeft}
           buddyLabel={profile?.buddyName || profile?.buddyPhone || undefined}
-          demoWalk={demoWalk}
+          demoWalk={demoWalk || locationSource === 'manual'}
           onDemoStepAway={() =>
             stepAwayFromTarget(lockdown.targetPoint, lockdown.unlockDistanceMeters)
           }
           onTriggerRedialNow={() =>
-            setLockdown((prev) => (prev ? { ...prev, redialSecondsLeft: 1 } : null))
+            setLockdown((prev) => (prev ? { ...prev, redialSecondsLeft: 0 } : null))
           }
           onEmergencyBreak={async (excuse) => {
             const dist = Math.round(haversineMeters(position, lockdown.targetPoint));
@@ -1360,7 +1316,6 @@ export default function GuardMapPage() {
               note: `Lock broken: ${excuse}`
             });
             setLockdown(null);
-            setRetreatPromise(null);
             setBanner(
               res?.smsSent
                 ? `Lock broken · Relapse logged & buddy SMS sent to ${profile?.buddyName || profile?.buddyPhone}.`

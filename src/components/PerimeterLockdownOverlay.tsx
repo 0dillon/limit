@@ -112,7 +112,7 @@ export default function PerimeterLockdownOverlay({
             <p className="pixel crt-amber m-0 text-xs font-bold">
               {mode === 'ignored'
                 ? 'CALL IGNORED · DEVICE LOCKED'
-                : 'STILL IN BANNED ZONE · DEVICE LOCKED'}
+                : 'PICKED UP & STILL INSIDE · DEVICE LOCKED'}
             </p>
 
             <h1 className="m-0 text-xl font-bold tracking-tight text-[var(--color-crt-text)]">
