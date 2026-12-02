@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { queryArcGis } from '@/lib/ai-rule-blocker';
 
 export const runtime = 'nodejs';
 
@@ -21,6 +22,18 @@ export async function GET(request: NextRequest) {
   }
 
   const hits: PlaceSearchHit[] = [];
+  const seen = new Set<string>();
+  const pushHit = (hit: PlaceSearchHit) => {
+    const key = `${hit.name.toLowerCase()}@${hit.lat.toFixed(3)},${hit.lng.toFixed(3)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    hits.push(hit);
+  };
+
+  const arcHits = await queryArcGis(query, hasBias ? { lat, lng } : undefined, 5);
+  for (const h of arcHits) {
+    pushHit(h);
+  }
 
   try {
     const photonParams = new URLSearchParams({
@@ -58,7 +71,7 @@ export async function GET(request: NextRequest) {
         const address = [p.street, p.city, p.state, p.country]
           .filter((v): v is string => Boolean(v && v !== name))
           .join(', ');
-        hits.push({
+        pushHit({
           name,
           address: address || name,
           lat: coords[1],

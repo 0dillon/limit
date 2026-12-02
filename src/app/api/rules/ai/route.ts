@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import {
   parseRuleWithAI,
+  resolveCityHint,
   resolveMatchingPlaces
 } from '@/lib/ai-rule-blocker';
 import { formatDistance, haversineMeters } from '@/lib/geo';
@@ -28,6 +29,8 @@ export async function POST(request: NextRequest) {
   const centerLat = typeof body.lat === 'number' && Number.isFinite(body.lat) ? body.lat : 6.4281;
   const centerLng = typeof body.lng === 'number' && Number.isFinite(body.lng) ? body.lng : 3.4219;
 
+  const cityHint = await resolveCityHint({ lat: centerLat, lng: centerLng });
+
   if (body.action === 'refresh' && body.zoneId) {
     const { data: existing, error: fetchError } = await supabase
       .from('banned_zones')
@@ -40,7 +43,7 @@ export async function POST(request: NextRequest) {
       return Response.json({ error: 'Rule not found.' }, { status: 404 });
     }
 
-    const parsed = await parseRuleWithAI(existing.rule_query || existing.name);
+    const parsed = await parseRuleWithAI(existing.rule_query || existing.name, cityHint);
     const matches = await resolveMatchingPlaces(parsed, { lat: centerLat, lng: centerLng }, 20);
     const primary = matches[0] ?? { lat: existing.lat, lng: existing.lng };
 
@@ -65,7 +68,7 @@ export async function POST(request: NextRequest) {
     return Response.json({ error: 'Tell Limit what you want to block first.' }, { status: 400 });
   }
 
-  const parsed = await parseRuleWithAI(prompt);
+  const parsed = await parseRuleWithAI(prompt, cityHint);
   // Fetch up to 20 closest matches even for single places, so [0] is guaranteed to be nearest!
   const matches = await resolveMatchingPlaces(parsed, { lat: centerLat, lng: centerLng }, 20);
   const closest = matches[0];

@@ -173,60 +173,117 @@ export function parseRuleDeterministically(rawPrompt: string): ParsedAiRule {
 }
 
 /**
- * Parses a natural-language blocking request using Google Gemini (gemini-3.1-flash-lite),
- * falling back to OpenAI-compatible VOICE_LLM_API_KEY or deterministic intent parsing.
+ * Resolves a compact city/region label for a coordinate pair (used to give AI regional place/spelling context).
  */
-export async function parseRuleWithAI(prompt: string): Promise<ParsedAiRule> {
+export async function resolveCityHint(center: { lat: number; lng: number }): Promise<string> {
+  try {
+    const res = await fetch(
+      `https://photon.komoot.io/reverse?lat=${center.lat}&lon=${center.lng}&limit=1`,
+      {
+        signal: AbortSignal.timeout(2200),
+        headers: { 'User-Agent': 'LimitAccountabilityApp/1.0' }
+      }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        features?: Array<{
+          properties?: { city?: string; state?: string; county?: string; country?: string };
+        }>;
+      };
+      const p = json.features?.[0]?.properties;
+      const hint = [p?.city || p?.county, p?.state, p?.country].filter(Boolean).join(', ');
+      if (hint) return hint;
+    }
+  } catch {
+    // Fallback to Nominatim below
+  }
+
+  try {
+    const rev = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=10&lat=${center.lat}&lon=${center.lng}`,
+      {
+        signal: AbortSignal.timeout(2500),
+        headers: { 'User-Agent': 'LimitAccountabilityApp/1.0' }
+      }
+    );
+    if (rev.ok) {
+      const rJson = (await rev.json()) as {
+        address?: { city?: string; state?: string; town?: string; county?: string; country?: string };
+      };
+      const a = rJson.address;
+      return [a?.city || a?.town || a?.county, a?.state, a?.country].filter(Boolean).join(', ');
+    }
+  } catch {
+    // Optional
+  }
+
+  return '';
+}
+
+/**
+ * Parses a natural-language blocking request using Google Gemini (gemini-3.1-flash-lite),
+ * repairing typos and phonetic misspellings using regional context when available.
+ */
+export async function parseRuleWithAI(prompt: string, cityHint?: string): Promise<ParsedAiRule> {
   const deterministic = parseRuleDeterministically(prompt);
   const geminiKey = process.env.GEMINI_API_KEY;
+  const regionLine = cityHint
+    ? `- User approximate area for disambiguation ONLY (do NOT copy into areaHint): ${cityHint}`
+    : '';
   const systemInstruction = [
     'Convert a user geofence/location-blocking request into ONE JSON object:',
     '{"ruleType":"category"|"place","name":string,"ruleQuery":string,"osmTags":[{"key":string,"value":string}],"brandTerms":string[],"areaHint":string|null,"reason":string|null,"radiusMeters":number}',
     'Guidelines:',
+    regionLine,
+    '- ALWAYS fix spelling mistakes, phone autocorrects, merged/split words, and phonetic misspellings to the real store, restaurant, or brand (e.g. near Lagos/Nigeria: "just right", "justryte", "justrit", "justriye" => name="Justrite", brandTerms=["Justrite","Just Rite","Justrite Superstore"]; "chickn republic" => "Chicken Republic"; "shprite" => "Shoprite").',
     '- "block all fast food restaurants", "avoid bars", "block every chicken republic", "stay away from betting shops" => ruleType "category" (ONE single rule watching all matching locations).',
-    '- A specific store/brand WITHOUT "all"/"every" (e.g. "block justrite", "chicken republic close to me", "block kfc near me") => ruleType "place", strip "close to me"/"near me" from name and brandTerms (so name="Chicken Republic", brandTerms=["Chicken Republic"]), and set areaHint=null so the app selects the closest branch.',
-    '- Set areaHint ONLY if the user explicitly wrote a street, neighborhood, or city (e.g. "Ikeja", "Lekki", "Victoria Island", "Abule Egba"). Otherwise null.',
+    '- A specific store/brand WITHOUT "all"/"every" (e.g. "block justrite", "chicken republic close to me", "block kfc near me") => ruleType "place", strip "close to me"/"near me" from name and brandTerms, and include common spacing/brand variants in brandTerms.',
+    '- Set areaHint ONLY if the user EXPLICITLY wrote a street, neighborhood, or city inside their request (e.g. "Ikeja", "Lekki", "Abule Egba"). Otherwise MUST be null.',
     '- Set osmTags appropriately (e.g. fast food => [{"key":"amenity","value":"fast_food"}]; bars => [{"key":"amenity","value":"bar"},{"key":"amenity","value":"pub"},{"key":"amenity","value":"nightclub"}]; supermarkets/Justrite/Shoprite => [{"key":"shop","value":"supermarket"}]).',
-    '- Keep radiusMeters tight (35 to 60 meters, e.g. 40 for a restaurant/shop/bar, 55 for a mall/supermarket) so it only fires when the user is actually arriving right outside or inside, unless the user specifies another distance.',
-    '- Extract personal reason if stated, else null. Output valid JSON only.'
-  ].join('\n');
+    '- Keep radiusMeters tight (35 to 60 meters, e.g. 40 for a restaurant/shop/bar, 55 for a mall/supermarket) unless the user specifies another distance.',
+    '- reason: ONLY preserve the user\'s own stated reason word-for-word when they wrote one (never replace it with generic reasons, AI commentary, or examples). Otherwise null. Output valid JSON only.'
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const userSpecifiedDistance = /\b\d+\s*(m|meters?|metres?|km|kilometers?|kilometres?)\b/i.test(prompt);
 
   if (geminiKey) {
-    for (const geminiModel of ['gemini-3.1-flash-lite', 'gemini-flash-latest']) {
-      try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${encodeURIComponent(geminiKey)}`,
-          {
-            method: 'POST',
-            signal: AbortSignal.timeout(7500),
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [
-                { role: 'user', parts: [{ text: `${systemInstruction}\n\nUser request: ${prompt}` }] }
-              ],
-              generationConfig: {
-                temperature: 0.1,
-                maxOutputTokens: 320,
-                responseMimeType: 'application/json'
-              }
-            })
-          }
-        );
-
-        if (res.ok) {
+    try {
+      const rawText = await Promise.any(
+        ['gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'].map(async (geminiModel) => {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+            {
+              method: 'POST',
+              signal: AbortSignal.timeout(7000),
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [
+                  { role: 'user', parts: [{ text: `${systemInstruction}\n\nUser request: ${prompt}` }] }
+                ],
+                generationConfig: {
+                  temperature: 0.1,
+                  maxOutputTokens: 320,
+                  responseMimeType: 'application/json'
+                }
+              })
+            }
+          );
+          if (!res.ok) throw new Error(`Gemini ${geminiModel} ${res.status}`);
           const json = (await res.json()) as {
             candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
           };
-          const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (rawText) {
-            return mergeAiJson(rawText, deterministic, userSpecifiedDistance);
-          }
-        }
-      } catch {
-        // Try next model or fallback
+          const text = json.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!text) throw new Error('Empty Gemini response');
+          return text;
+        })
+      );
+      if (rawText) {
+        return mergeAiJson(rawText, deterministic, userSpecifiedDistance, prompt);
       }
+    } catch {
+      // Fallback to OpenAI-compatible key or deterministic parser
     }
   }
 
@@ -271,16 +328,23 @@ export async function parseRuleWithAI(prompt: string): Promise<ParsedAiRule> {
     };
     const content = payload.choices?.[0]?.message?.content;
     if (!content) return deterministic;
-    return mergeAiJson(content, deterministic, userSpecifiedDistance);
+    return mergeAiJson(content, deterministic, userSpecifiedDistance, prompt);
   } catch {
     return deterministic;
   }
 }
 
+function isAiCommentaryReason(reason: string): boolean {
+  return /\b(user(?:'s|s)?\s+(?:phrase|input|query|request)|phonetic|autocorrect|misspell(?:ed|ing)|typo|corrected\s+spelling|intended\s+to|likely\s+resulted)\b/i.test(
+    reason
+  );
+}
+
 function mergeAiJson(
   rawJson: string,
   fallback: ParsedAiRule,
-  allowWideRadius = false
+  allowWideRadius = false,
+  rawPrompt = ''
 ): ParsedAiRule {
   try {
     const parsed = JSON.parse(rawJson) as {
@@ -306,12 +370,35 @@ function mergeAiJson(
             .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
             .map((b) => cleanTargetPhrase(b) || b.trim())
             .filter(Boolean)
-            .slice(0, 5)
+            .slice(0, 6)
         : fallback.brandTerms
     );
 
     const cleanedName = cleanTargetPhrase(parsed.name || fallback.name) || parsed.name || fallback.name;
     const cleanedQuery = cleanTargetPhrase(parsed.ruleQuery || fallback.ruleQuery) || parsed.ruleQuery || fallback.ruleQuery;
+
+    const rawHint =
+      typeof parsed.areaHint === 'string' && parsed.areaHint.trim()
+        ? parsed.areaHint.trim().slice(0, 120)
+        : undefined;
+    const promptLower = rawPrompt.toLowerCase();
+    const areaHint =
+      rawHint &&
+      (!rawPrompt ||
+        rawHint
+          .toLowerCase()
+          .split(/[\s,]+/)
+          .some((tok) => tok.length >= 3 && promptLower.includes(tok)))
+        ? rawHint
+        : undefined;
+
+    const candidateReason =
+      typeof parsed.reason === 'string' && parsed.reason.trim()
+        ? parsed.reason.trim().slice(0, 280)
+        : undefined;
+    const cleanReason =
+      fallback.reason ||
+      (candidateReason && !isAiCommentaryReason(candidateReason) ? candidateReason : undefined);
 
     return {
       ruleType: parsed.ruleType === 'category' ? 'category' : 'place',
@@ -319,14 +406,8 @@ function mergeAiJson(
       ruleQuery: cleanedQuery.trim().slice(0, 120),
       osmQueries: osmQueries.length > 0 ? osmQueries : fallback.osmQueries,
       brandTerms: brandTerms.length > 0 ? brandTerms : fallback.brandTerms,
-      areaHint:
-        typeof parsed.areaHint === 'string' && parsed.areaHint.trim()
-          ? parsed.areaHint.trim().slice(0, 120)
-          : undefined,
-      reason:
-        typeof parsed.reason === 'string' && parsed.reason.trim()
-          ? parsed.reason.trim().slice(0, 280)
-          : fallback.reason,
+      areaHint,
+      reason: cleanReason,
       radiusMeters:
         typeof parsed.radiusMeters === 'number' && Number.isFinite(parsed.radiusMeters)
           ? allowWideRadius
@@ -353,30 +434,33 @@ const OVERPASS_ENDPOINTS = [
 
 async function queryOverpass(clauses: string[], outLimit: number): Promise<OverpassElement[]> {
   if (clauses.length === 0) return [];
-  const overpassQuery = `[out:json][timeout:6];(${clauses.join('')});out center ${outLimit};`;
+  const overpassQuery = `[out:json][timeout:4];(${clauses.join('')});out center ${outLimit};`;
   const body = `data=${encodeURIComponent(overpassQuery)}`;
 
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        signal: AbortSignal.timeout(6500),
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': 'LimitAccountabilityApp/1.0'
-        },
-        body
-      });
-      if (!res.ok) continue;
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('json')) continue;
-      const json = (await res.json()) as { elements?: OverpassElement[] };
-      if (Array.isArray(json.elements)) return json.elements;
-    } catch {
-      // Try mirror
-    }
+  try {
+    return await Promise.any(
+      OVERPASS_ENDPOINTS.map(async (endpoint) => {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          signal: AbortSignal.timeout(4000),
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+            'User-Agent': 'LimitAccountabilityApp/1.0'
+          },
+          body
+        });
+        if (!res.ok) throw new Error(`Overpass ${res.status}`);
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('json')) throw new Error('Overpass non-JSON');
+        const json = (await res.json()) as { elements?: OverpassElement[] };
+        if (!Array.isArray(json.elements)) throw new Error('Overpass invalid JSON');
+        return json.elements;
+      })
+    );
+  } catch {
+    return [];
   }
-  return [];
 }
 
 async function queryPhoton(
@@ -497,8 +581,145 @@ function buildBrandClauses(
   return clauses;
 }
 
+export type ResolvedGeoHit = { name: string; address: string; lat: number; lng: number };
+
 /**
- * Resolves real nearby OpenStreetMap / Photon places matching a category or specific brand/place,
+ * Queries ArcGIS World Geocoder for named commercial POIs and retail chains.
+ */
+export async function queryArcGis(
+  searchText: string,
+  center?: { lat: number; lng: number },
+  limit = 10
+): Promise<ResolvedGeoHit[]> {
+  try {
+    const params = new URLSearchParams({
+      f: 'json',
+      outFields: 'PlaceName,Place_addr,Type',
+      maxLocations: String(limit),
+      SingleLine: searchText
+    });
+    if (center && Number.isFinite(center.lat) && Number.isFinite(center.lng)) {
+      params.set('location', `${center.lng},${center.lat}`);
+    }
+
+    const res = await fetch(
+      `https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?${params.toString()}`,
+      {
+        signal: AbortSignal.timeout(4500),
+        headers: { 'User-Agent': 'LimitAccountabilityApp/1.0' }
+      }
+    );
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      candidates?: Array<{
+        address?: string;
+        score?: number;
+        location?: { x?: number; y?: number };
+        attributes?: { PlaceName?: string; Place_addr?: string; Type?: string };
+      }>;
+    };
+
+    const hits: ResolvedGeoHit[] = [];
+    for (const c of json.candidates ?? []) {
+      const lat = c.location?.y;
+      const lng = c.location?.x;
+      if (typeof lat !== 'number' || typeof lng !== 'number') continue;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      const placeName = (c.attributes?.PlaceName || c.address || '').trim();
+      const placeAddr = (c.attributes?.Place_addr || c.address || placeName).trim();
+      if (!placeName) continue;
+      hits.push({
+        name: placeName,
+        address: placeAddr || placeName,
+        lat,
+        lng
+      });
+    }
+    return hits;
+  } catch {
+    return [];
+  }
+}
+
+function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp = Array.from({ length: n + 1 }, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] =
+        a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+
+function phoneticSkeleton(value: string): string {
+  const cleaned = value
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .replace(/igh/g, 'i')
+    .replace(/gh/g, '')
+    .replace(/ph/g, 'f')
+    .replace(/ck/g, 'k')
+    .replace(/([a-z0-9])\1+/g, '$1');
+  if (cleaned.length <= 2) return cleaned;
+  return cleaned[0] + cleaned.slice(1).replace(/[aeiouy]/g, '');
+}
+
+export function matchesBrandTerms(
+  name: string,
+  address: string,
+  brandTerms: string[]
+): boolean {
+  if (brandTerms.length === 0) return true;
+  const normFull = `${name} ${address}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normName = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const nameSkeleton = phoneticSkeleton(name);
+  const firstWordSkeleton = phoneticSkeleton(name.split(/\s+/)[0] || name);
+  const nameWords = name.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3);
+
+  for (const term of brandTerms) {
+    const cleanTerm = term.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!cleanTerm) continue;
+    if (normFull.includes(cleanTerm)) return true;
+
+    const termSkeleton = phoneticSkeleton(term);
+    if (
+      termSkeleton.length >= 4 &&
+      (nameSkeleton === termSkeleton ||
+        firstWordSkeleton === termSkeleton ||
+        nameSkeleton.startsWith(termSkeleton))
+    ) {
+      return true;
+    }
+
+    if (cleanTerm.length >= 5 && normName.length >= 4) {
+      const maxLen = Math.max(cleanTerm.length, normName.length);
+      if (1 - editDistance(cleanTerm, normName) / maxLen >= 0.75) return true;
+    }
+
+    const termWords = term.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
+    if (
+      termWords.length > 0 &&
+      termWords.every((tw) =>
+        nameWords.some((nw) => 1 - editDistance(tw, nw) / Math.max(tw.length, nw.length) >= 0.78)
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves real nearby Overpass, Photon, ArcGIS, and Nominatim places matching a category or brand/place,
  * strictly enforcing proximity (max 80km unless user specified an explicit area) and sorting closest-first.
  */
 export async function resolveMatchingPlaces(
@@ -520,19 +741,27 @@ export async function resolveMatchingPlaces(
   };
 
   if (parsed.areaHint) {
-    const fullQ = [parsed.brandTerms[0] || parsed.ruleQuery, parsed.areaHint].filter(Boolean).join(' ');
-    const [areaNom, areaPhoton] = await Promise.all([
+    const primaryTerm = parsed.brandTerms[0] || parsed.ruleQuery;
+    const fullQ = [primaryTerm, parsed.areaHint].filter(Boolean).join(' ');
+    const [areaNom, areaPhoton, areaArc] = await Promise.all([
       queryNominatim(fullQ, center, null, 12),
-      queryPhoton(fullQ, center, 12)
+      queryPhoton(fullQ, center, 12),
+      queryArcGis(fullQ, center, 12)
     ]);
-    for (const hit of [...areaNom, ...areaPhoton]) {
+    for (const hit of [...areaNom, ...areaPhoton, ...areaArc]) {
+      if (parsed.brandTerms.length > 0 && !matchesBrandTerms(hit.name, hit.address, parsed.brandTerms)) {
+        continue;
+      }
       pushCandidate({ name: hit.name, address: hit.address, lat: hit.lat, lng: hit.lng });
     }
   } else {
-    const searchTerms =
-      parsed.brandTerms.length > 0
-        ? parsed.brandTerms.slice(0, 3)
-        : [parsed.ruleQuery || parsed.name];
+    const searchTerms = Array.from(
+      new Set(
+        (parsed.brandTerms.length > 0 ? parsed.brandTerms : [parsed.ruleQuery || parsed.name])
+          .map((t) => t.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 4);
 
     const clauses: string[] = [];
     const radius = parsed.ruleType === 'category' ? 10000 : 35000;
@@ -550,11 +779,12 @@ export async function resolveMatchingPlaces(
       }
     }
 
-    // Query Overpass, Photon across brand/query variants, and bounded Nominatim in parallel!
-    const [elements, photonHitsList, nomBounded] = await Promise.all([
+    // Query Overpass, Photon, ArcGIS, and bounded Nominatim across brand variants in parallel
+    const [elements, photonHitsList, arcHitsList, nomHitsList] = await Promise.all([
       queryOverpass(clauses, 40),
       Promise.all(searchTerms.map((term) => queryPhoton(term, center, 15))),
-      queryNominatim(searchTerms[0], center, 0.3, 15)
+      Promise.all(searchTerms.map((term) => queryArcGis(term, center, 12))),
+      Promise.all(searchTerms.slice(0, 2).map((term) => queryNominatim(term, center, 0.35, 15)))
     ]);
 
     for (const el of elements) {
@@ -576,56 +806,45 @@ export async function resolveMatchingPlaces(
       }
     }
 
-    const brandMatchers = parsed.brandTerms.map((t) => t.toLowerCase().replace(/\s+/g, ''));
-    for (const hits of [...photonHitsList, nomBounded]) {
+    for (const hits of [...arcHitsList, ...photonHitsList, ...nomHitsList]) {
       for (const hit of hits) {
-        if (brandMatchers.length > 0) {
-          const normalized = `${hit.name} ${hit.address}`.toLowerCase().replace(/[^a-z0-9]/g, '');
-          const matched = brandMatchers.some((b) => normalized.includes(b.replace(/[^a-z0-9]/g, '')));
-          if (!matched) continue;
+        if (
+          parsed.brandTerms.length > 0 &&
+          !matchesBrandTerms(hit.name, hit.address, parsed.brandTerms)
+        ) {
+          continue;
         }
         pushCandidate(hit);
       }
     }
 
-    // Supplement/fallback via wider Nominatim + city-scoped query (still strictly <= 80km!)
+    // Supplement/fallback via wider Nominatim + city-scoped + phonetic query (still strictly <= 80km)
     if (candidates.length === 0) {
-      let cityName = '';
-      try {
-        const rev = await fetch(
-          `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=10&lat=${center.lat}&lon=${center.lng}`,
-          {
-            signal: AbortSignal.timeout(3500),
-            headers: { 'User-Agent': 'LimitAccountabilityApp/1.0' }
-          }
-        );
-        if (rev.ok) {
-          const rJson = (await rev.json()) as {
-            address?: { city?: string; state?: string; town?: string; county?: string };
-          };
-          cityName =
-            rJson.address?.city ||
-            rJson.address?.state ||
-            rJson.address?.town ||
-            rJson.address?.county ||
-            '';
-        }
-      } catch {
-        // Optional
-      }
-
-      const wideQueries = cityName
-        ? searchTerms.flatMap((t) => [`${t} ${cityName}`, t])
-        : searchTerms;
-      const nomWideList = await Promise.all(
-        wideQueries.slice(0, 4).map((t) => queryNominatim(t, center, null, 15))
-      );
-      for (const hits of nomWideList) {
+      const cityHint = await resolveCityHint(center);
+      const shortCity = cityHint.split(',')[0]?.trim() || '';
+      const phoneticFallbackTerms = searchTerms.flatMap((t) => {
+        const collapsed = t.replace(/\s+/g, '');
+        const iteVariant = collapsed.replace(/ight$/i, 'ite');
+        return [t, collapsed, iteVariant].filter((v) => v.length >= 3);
+      });
+      const wideQueries = Array.from(
+        new Set(
+          shortCity
+            ? phoneticFallbackTerms.flatMap((t) => [`${t} ${shortCity}`, t])
+            : phoneticFallbackTerms
+        )
+      ).slice(0, 4);
+      const [nomWideList, arcWideList] = await Promise.all([
+        Promise.all(wideQueries.map((t) => queryNominatim(t, center, null, 15))),
+        Promise.all(wideQueries.slice(0, 2).map((t) => queryArcGis(t, center, 10)))
+      ]);
+      for (const hits of [...arcWideList, ...nomWideList]) {
         for (const hit of hits) {
-          if (brandMatchers.length > 0) {
-            const normalized = `${hit.name} ${hit.address}`.toLowerCase().replace(/[^a-z0-9]/g, '');
-            const matched = brandMatchers.some((b) => normalized.includes(b.replace(/[^a-z0-9]/g, '')));
-            if (!matched) continue;
+          if (
+            parsed.brandTerms.length > 0 &&
+            !matchesBrandTerms(hit.name, hit.address, parsed.brandTerms)
+          ) {
+            continue;
           }
           pushCandidate(hit);
         }
