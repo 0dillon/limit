@@ -321,20 +321,16 @@ export default function GuardMapPage() {
   const stepAwayFromTarget = useCallback(
     (target: GeoPoint, minOutDistance: number) => {
       const current = haversineMeters(position, target);
-      const stepMeters = Math.max(80, minOutDistance - current + 25);
-      // Move south-east away from spot cleanly
-      const latDelta =
-        Math.abs(position.lat - target.lat) + Math.abs(position.lng - target.lng) < 1e-6
-          ? 0.0007
-          : position.lat - target.lat;
-      const lngDelta =
-        Math.abs(position.lat - target.lat) + Math.abs(position.lng - target.lng) < 1e-6
-          ? 0.0007
-          : position.lng - target.lng;
-      const d = Math.max(1, Math.hypot(latDelta, lngDelta));
+      const stepMeters = Math.max(85, minOutDistance - current + 30);
+      const rawLat = position.lat - target.lat;
+      const rawLng = position.lng - target.lng;
+      const isSameSpot = Math.hypot(rawLat, rawLng) < 1e-6;
+      const dirLat = isSameSpot ? 0.7071 : rawLat / Math.hypot(rawLat, rawLng);
+      const dirLng = isSameSpot ? 0.7071 : rawLng / Math.hypot(rawLat, rawLng);
+      const cosLat = Math.max(0.2, Math.cos((target.lat * Math.PI) / 180));
       const farAway = {
-        lat: position.lat + (latDelta / d) * (stepMeters / 111_000),
-        lng: position.lng + (lngDelta / d) * (stepMeters / 111_000)
+        lat: position.lat + (dirLat * stepMeters) / 111_000,
+        lng: position.lng + (dirLng * stepMeters) / (111_000 * cosLat)
       };
       locationSourceRef.current = 'demo';
       setLocationSource('demo');

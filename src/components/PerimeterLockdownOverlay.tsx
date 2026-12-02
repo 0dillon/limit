@@ -78,7 +78,7 @@ export default function PerimeterLockdownOverlay({
       role="dialog"
       aria-modal="true"
       aria-label="Phone perimeter lockdown active"
-      className="fixed inset-0 z-[1500] flex flex-col justify-between overflow-y-auto bg-[var(--color-crt)] p-3 text-[var(--color-crt-text)] sm:p-6"
+      className="fixed inset-0 z-[1500] flex flex-col justify-between overflow-y-auto bg-[var(--color-crt)] p-2.5 text-[var(--color-crt-text)] sm:p-4"
     >
       {/* Simulated hardware phone lock status strip */}
       <div className="mx-auto flex w-full max-w-lg items-center justify-between border border-[var(--color-crt-border)] bg-black/50 px-3.5 py-2 text-xs">
@@ -92,7 +92,7 @@ export default function PerimeterLockdownOverlay({
       </div>
 
       {/* Main retro-brutalist lockdown chassis */}
-      <div className="retro-panel mx-auto my-4 w-full max-w-lg text-ink">
+      <div className="retro-panel mx-auto my-2 w-full max-w-lg text-ink">
         <RetroWindowHeader
           title="PHONE LOCKED · LEAVE THE AREA"
           rightSlot={
@@ -103,10 +103,10 @@ export default function PerimeterLockdownOverlay({
           }
         />
 
-        <div className="flex flex-col gap-4 bg-tray p-4 sm:p-5">
-          <div className="crt-screen flex flex-col items-center gap-2.5 border-2 border-ink px-4 py-5 text-center">
-            <div className="inline-flex h-14 w-14 items-center justify-center border-2 border-[var(--color-amber-border)] bg-[var(--color-amber-bg)] crt-amber">
-              <ShieldAlert className="h-7 w-7" />
+        <div className="flex flex-col gap-3 bg-tray p-3.5 sm:p-4">
+          <div className="crt-screen flex flex-col items-center gap-2 border-2 border-ink px-4 py-3.5 text-center">
+            <div className="inline-flex h-11 w-11 items-center justify-center border-2 border-[var(--color-amber-border)] bg-[var(--color-amber-bg)] crt-amber">
+              <ShieldAlert className="h-5 w-5" />
             </div>
 
             <p className="pixel crt-amber m-0 text-xs font-bold">
