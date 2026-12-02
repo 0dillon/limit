@@ -17,8 +17,10 @@ type CallSessionProps = {
   voiceAccent: string;
   voiceGender: 'female' | 'male';
   phoneStatusNote: string | null;
+  strikeLevel?: number;
   onAnswered: () => Promise<string | null> | string | null | void;
   onDeclined: () => void;
+  onHangup?: (logId: string | null) => void;
   onTranscriptUpdate?: (logId: string | null, transcript: TranscriptTurn[], excuse?: string) => void;
   onClose: () => void;
 };
@@ -41,8 +43,10 @@ export default function IncomingCallModal({
   voiceAccent,
   voiceGender,
   phoneStatusNote,
+  strikeLevel = 1,
   onAnswered,
   onDeclined,
+  onHangup,
   onTranscriptUpdate,
   onClose
 }: CallSessionProps) {
@@ -256,6 +260,7 @@ export default function IncomingCallModal({
 
   const handleHangup = () => {
     stopAllAudio();
+    onHangup?.(logIdRef.current);
     onClose();
   };
 
@@ -426,8 +431,13 @@ export default function IncomingCallModal({
           </div>
 
           <div className="flex items-center gap-2.5">
-            <span className="retro-led retro-led-amber" aria-hidden />
-            <h2 className="pixel m-0 text-sm font-bold tracking-tight">Limit</h2>
+            <span
+              className={`retro-led ${strikeLevel > 1 ? 'retro-led-danger' : 'retro-led-amber'}`}
+              aria-hidden
+            />
+            <h2 className="pixel m-0 text-sm font-bold tracking-tight">
+              {strikeLevel > 1 ? `Limit · Strike ${strikeLevel}` : 'Limit'}
+            </h2>
             {speakingNow && (
               <span className="inline-flex h-4 items-center gap-1" aria-hidden="true">
                 {[0, 1, 2, 3].map((b) => (
@@ -474,8 +484,13 @@ export default function IncomingCallModal({
 
             <button type="button" className="ui-btn w-full" onClick={handleDecline}>
               <PhoneOff className="h-4 w-4" />
-              Ignore call
+              {strikeLevel > 1 ? 'Ignore Strike 2 (Logs Relapse)' : 'Ignore call'}
             </button>
+            <p className="mono m-0 text-center text-[11px] font-medium text-muted">
+              {strikeLevel > 1
+                ? 'Ignoring Strike 2 logs a relapse and notifies your accountability buddy.'
+                : 'Ignoring does not clear the ban — Limit redials in 20s if you stay inside.'}
+            </p>
           </div>
         ) : (
           <div className="mt-2 flex min-h-0 flex-1 flex-col border border-ink bg-tile">

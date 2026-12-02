@@ -58,6 +58,25 @@ export async function PATCH(request: NextRequest) {
   if (typeof body.onboarding_completed === 'boolean') {
     update.onboarding_completed = body.onboarding_completed;
   }
+  if (typeof body.buddy_name === 'string') {
+    update.buddy_name = body.buddy_name.trim().slice(0, 80);
+  }
+  if (typeof body.buddy_phone === 'string') {
+    const cleanBuddy = body.buddy_phone.replace(/\s+/g, '').trim();
+    if (cleanBuddy && !/^\+[1-9]\d{7,14}$/.test(cleanBuddy)) {
+      return Response.json(
+        { error: 'Enter a valid buddy phone number with country code (e.g. +2348012345678).' },
+        { status: 400 }
+      );
+    }
+    update.buddy_phone = cleanBuddy;
+  }
+  if (typeof body.alert_buddy_on_relapse === 'boolean') {
+    update.alert_buddy_on_relapse = body.alert_buddy_on_relapse;
+  }
+  if (typeof body.avg_spend_naira === 'number') {
+    update.avg_spend_naira = Math.min(1_000_000, Math.max(0, Math.round(body.avg_spend_naira)));
+  }
 
   const { data, error } = await supabase
     .from('profiles')

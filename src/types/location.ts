@@ -51,12 +51,21 @@ export type UserProfile = {
   warningBufferMeters: number;
   strictMode: boolean;
   onboardingCompleted: boolean;
+  buddyName: string;
+  buddyPhone: string;
+  alertBuddyOnRelapse: boolean;
+  avgSpendNaira: number;
+  cleanEscapes: number;
+  relapses: number;
+  currentStreak: number;
 };
 
 export type TranscriptTurn = {
   role: 'guard' | 'user';
   text: string;
 };
+
+export type CallOutcome = 'pending' | 'walked_away' | 'ignored' | 'relapse' | 'buddy_alerted';
 
 export type CallLogEntry = {
   id: string;
@@ -65,6 +74,9 @@ export type CallLogEntry = {
   distanceMeters: number;
   channel: 'browser' | 'vapi' | 'bimpe' | 'twilio';
   status: 'ringing' | 'answered' | 'declined' | 'initiated' | 'failed' | 'completed';
+  outcome: CallOutcome;
+  strikeLevel: number;
+  buddyAlerted: boolean;
   openingLine: string;
   providerCallId?: string;
   transcript: TranscriptTurn[];

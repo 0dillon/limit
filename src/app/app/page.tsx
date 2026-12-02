@@ -10,11 +10,13 @@ import {
   PhoneCall,
   RefreshCw,
   Search,
+  ShieldAlert,
   Sparkles,
   X
 } from 'lucide-react';
 import AppNav from '@/components/AppNav';
 import IncomingCallModal from '@/components/IncomingCallModal';
+import PerimeterLockdownOverlay from '@/components/PerimeterLockdownOverlay';
 import RetroWindowHeader from '@/components/RetroWindowHeader';
 import HoldButton from '@/components/kokonutui/hold-button';
 import { getBestBrowserLocation, watchBestBrowserLocation } from '@/lib/browser-location';
@@ -23,6 +25,7 @@ import {
   evaluateZones,
   findTriggerCandidate,
   formatDistance,
+  haversineMeters,
   stepToward
 } from '@/lib/geo';
 import { mapProfile, mapZone, type ProfileRow, type ZoneRow } from '@/lib/mappers';
@@ -38,9 +41,30 @@ const MapBoard = dynamic(() => import('@/components/MapBoard'), { ssr: false });
 
 type ActiveModalState = {
   zone: BannedZone;
+  targetPoint: GeoPoint;
   distanceMeters: number;
   openingLine: string;
   phoneStatusNote: string | null;
+  strikeLevel: number;
+};
+
+type RetreatPromiseState = {
+  zone: BannedZone;
+  targetPoint: GeoPoint;
+  logId: string | null;
+  strikeLevel: number;
+  secondsLeft: number;
+  unlockDistanceMeters: number;
+};
+
+type LockdownState = {
+  zone: BannedZone;
+  targetPoint: GeoPoint;
+  mode: 'ignored' | 'post_call_breach';
+  logId: string | null;
+  strikeLevel: number;
+  redialSecondsLeft: number | null;
+  unlockDistanceMeters: number;
 };
 
 type LocationSource = 'pending' | 'gps' | 'ip' | 'manual' | 'demo';
@@ -84,9 +108,12 @@ export default function GuardMapPage() {
   const [focusPoint, setFocusPoint] = useState<FocusTarget | null>(null);
 
   const [activeModal, setActiveModal] = useState<ActiveModalState | null>(null);
+  const [retreatPromise, setRetreatPromise] = useState<RetreatPromiseState | null>(null);
+  const [lockdown, setLockdown] = useState<LockdownState | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const triggeringRef = useRef(false);
+  const clearingRef = useRef(false);
   const hasGpsFixRef = useRef(false);
   const locationSourceRef = useRef<LocationSource>('pending');
   const mapCenterRef = useRef<GeoPoint>(DEFAULT_CENTER);
@@ -188,10 +215,17 @@ export default function GuardMapPage() {
   );
 
   const triggerCall = useCallback(
-    async (zone: BannedZone, distanceMeters: number, matchedPlaceName?: string) => {
+    async (
+      zone: BannedZone,
+      distanceMeters: number,
+      matchedPlaceName?: string,
+      options?: { strikeLevel?: number; targetPoint?: GeoPoint; customLine?: string }
+    ) => {
       if (triggeringRef.current) return;
       triggeringRef.current = true;
 
+      const strikeLevel = options?.strikeLevel ?? 1;
+      const targetPoint = options?.targetPoint ?? { lat: zone.lat, lng: zone.lng };
       const placeLabel = matchedPlaceName || zone.name;
       const timestamp = Date.now();
       setNowMs(timestamp);
@@ -205,7 +239,11 @@ export default function GuardMapPage() {
         body: JSON.stringify({ last_triggered_at: new Date(timestamp).toISOString() })
       });
 
-      const openingLine = buildOpeningLine(zone, openingTemplate, placeLabel);
+      const openingLine =
+        options?.customLine ||
+        (strikeLevel > 1
+          ? `Strike ${strikeLevel}! You are STILL inside ${placeLabel}. Leave the perimeter right now to unlock your phone!`
+          : buildOpeningLine(zone, openingTemplate, placeLabel));
       let phoneStatusNote: string | null = null;
 
       if (profile?.phoneNumber) {
@@ -238,24 +276,172 @@ export default function GuardMapPage() {
 
       setActiveModal({
         zone: { ...zone, name: placeLabel },
+        targetPoint,
         distanceMeters,
         openingLine,
-        phoneStatusNote
+        phoneStatusNote,
+        strikeLevel
       });
       triggeringRef.current = false;
     },
     [openingTemplate, profile?.phoneNumber]
   );
 
+  const reportOutcome = useCallback(
+    async (payload: {
+      outcome: 'walked_away' | 'ignored' | 'relapse';
+      zone: BannedZone;
+      distanceMeters: number;
+      logId?: string | null;
+      strikeLevel?: number;
+      note?: string;
+    }) => {
+      try {
+        const res = await fetch('/api/accountability/alert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            outcome: payload.outcome,
+            zoneId: payload.zone.id,
+            place: payload.zone.name,
+            reason: payload.zone.reason,
+            distanceMeters: payload.distanceMeters,
+            logId: payload.logId,
+            strikeLevel: payload.strikeLevel ?? 1,
+            note: payload.note
+          })
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as {
+          profile?: ProfileRow;
+          smsSent?: boolean;
+          smsError?: string | null;
+          whatsappUrl?: string | null;
+        };
+        if (data.profile) setProfile(mapProfile(data.profile));
+        return data;
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const stepAwayFromTarget = useCallback(
+    (target: GeoPoint, minOutDistance: number) => {
+      const current = haversineMeters(position, target);
+      const stepMeters = Math.max(80, minOutDistance - current + 25);
+      // Move south-east away from spot cleanly
+      const latDelta =
+        Math.abs(position.lat - target.lat) + Math.abs(position.lng - target.lng) < 1e-6
+          ? 0.0007
+          : position.lat - target.lat;
+      const lngDelta =
+        Math.abs(position.lat - target.lat) + Math.abs(position.lng - target.lng) < 1e-6
+          ? 0.0007
+          : position.lng - target.lng;
+      const d = Math.max(1, Math.hypot(latDelta, lngDelta));
+      const farAway = {
+        lat: position.lat + (latDelta / d) * (stepMeters / 111_000),
+        lng: position.lng + (lngDelta / d) * (stepMeters / 111_000)
+      };
+      locationSourceRef.current = 'demo';
+      setLocationSource('demo');
+      setPosition(farAway);
+      setFocusPoint({ ...farAway, zoom: 16 });
+    },
+    [position]
+  );
+
   const hasTrustedPosition =
     locationSource === 'gps' || locationSource === 'manual' || demoWalk;
 
   useEffect(() => {
-    if (loading || activeModal || !hasTrustedPosition) return;
+    if (loading || activeModal || lockdown || retreatPromise || !hasTrustedPosition) return;
     const candidate = findTriggerCandidate(results);
     if (!candidate) return;
-    void triggerCall(candidate.zone, candidate.distanceMeters, candidate.matchedPlaceName);
-  }, [loading, results, activeModal, hasTrustedPosition, triggerCall]);
+    void triggerCall(candidate.zone, candidate.distanceMeters, candidate.matchedPlaceName, {
+      targetPoint: candidate.matchedPoint ?? { lat: candidate.zone.lat, lng: candidate.zone.lng }
+    });
+  }, [loading, results, activeModal, lockdown, retreatPromise, hasTrustedPosition, triggerCall]);
+
+  // Auto-unlock lockdown / clear retreat promise the instant GPS leaves the perimeter
+  useEffect(() => {
+    const activeCheck = lockdown || retreatPromise;
+    if (!activeCheck || clearingRef.current) return;
+    const liveDist = Math.round(haversineMeters(position, activeCheck.targetPoint));
+    if (liveDist <= activeCheck.unlockDistanceMeters) return;
+
+    clearingRef.current = true;
+    const savedNaira = profile?.avgSpendNaira ?? 3500;
+    const targetZone = activeCheck.zone;
+    const targetLogId = activeCheck.logId;
+    const strikeLevel = activeCheck.strikeLevel;
+    setLockdown(null);
+    setRetreatPromise(null);
+
+    void reportOutcome({
+      outcome: 'walked_away',
+      zone: targetZone,
+      distanceMeters: liveDist,
+      logId: targetLogId,
+      strikeLevel
+    }).then(() => {
+      clearingRef.current = false;
+      setBanner(
+        `Perimeter cleared (${formatDistance(liveDist)} away). Phone unlocked · Clean Escape logged (+₦${savedNaira.toLocaleString()} saved).`
+      );
+    });
+  }, [position, lockdown, retreatPromise, profile?.avgSpendNaira, reportOutcome]);
+
+  // Post-call promise countdown (if user hangs up and stays inside)
+  useEffect(() => {
+    if (!retreatPromise || activeModal) return;
+    const id = setInterval(() => {
+      setRetreatPromise((prev) => {
+        if (!prev) return null;
+        if (prev.secondsLeft > 1) {
+          return { ...prev, secondsLeft: prev.secondsLeft - 1 };
+        }
+        const liveDist = Math.round(haversineMeters(position, prev.targetPoint));
+        setLockdown({
+          zone: prev.zone,
+          targetPoint: prev.targetPoint,
+          mode: 'post_call_breach',
+          logId: prev.logId,
+          strikeLevel: 2,
+          redialSecondsLeft: null,
+          unlockDistanceMeters: prev.unlockDistanceMeters
+        });
+        void triggerCall(prev.zone, liveDist, prev.zone.name, {
+          strikeLevel: 2,
+          targetPoint: prev.targetPoint
+        });
+        return null;
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [retreatPromise, activeModal, position, triggerCall]);
+
+  // Lockdown Strike 2 auto-redial countdown
+  useEffect(() => {
+    if (!lockdown || lockdown.redialSecondsLeft === null || activeModal) return;
+    const id = setInterval(() => {
+      setLockdown((prev) => {
+        if (!prev || prev.redialSecondsLeft === null) return prev;
+        if (prev.redialSecondsLeft > 1) {
+          return { ...prev, redialSecondsLeft: prev.redialSecondsLeft - 1 };
+        }
+        const liveDist = Math.round(haversineMeters(position, prev.targetPoint));
+        void triggerCall(prev.zone, liveDist, prev.zone.name, {
+          strikeLevel: 2,
+          targetPoint: prev.targetPoint
+        });
+        return { ...prev, strikeLevel: 2, redialSecondsLeft: null };
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [lockdown, activeModal, position, triggerCall]);
 
   const handleAiBlock = async (e?: React.FormEvent, overridePrompt?: string) => {
     if (e) e.preventDefault();
@@ -453,7 +639,8 @@ export default function GuardMapPage() {
     zone: BannedZone,
     distanceMeters: number,
     openingLine: string,
-    status: 'answered' | 'declined'
+    status: 'answered' | 'declined',
+    strikeLevel = 1
   ): Promise<string | null> => {
     try {
       const res = await fetch('/api/calls/log', {
@@ -465,6 +652,8 @@ export default function GuardMapPage() {
           distance_meters: distanceMeters,
           channel: 'browser',
           status,
+          outcome: status === 'declined' ? 'ignored' : 'pending',
+          strike_level: strikeLevel,
           opening_line: openingLine,
           transcript: status === 'answered' ? [{ role: 'guard', text: openingLine }] : []
         })
@@ -527,6 +716,17 @@ export default function GuardMapPage() {
               {closest && locationSource !== 'pending' ? formatDistance(closest.distanceMeters) : '-- m'}
             </span>
           </div>
+
+          {profile && (
+            <div className="retro-well flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
+              <span className="mono font-bold text-ink">
+                Streak: {profile.currentStreak} · Escapes: {profile.cleanEscapes}
+              </span>
+              <span className="pixel text-[var(--color-ok)]">
+                ₦{(profile.cleanEscapes * profile.avgSpendNaira).toLocaleString()} saved
+              </span>
+            </div>
+          )}
 
           <div className="flex flex-col gap-3 border border-ink bg-tile p-3.5">
             <div className="flex items-center justify-between gap-2 border-b border-ink pb-2">
@@ -715,7 +915,11 @@ export default function GuardMapPage() {
                       <button
                         type="button"
                         className="ui-btn ui-btn-primary min-h-9 px-3.5 text-xs"
-                        onClick={() => void triggerCall(zone, distanceMeters, matchedPlaceName)}
+                        onClick={() =>
+                          void triggerCall(zone, distanceMeters, matchedPlaceName, {
+                            targetPoint: matchedPoint ?? { lat: zone.lat, lng: zone.lng }
+                          })
+                        }
                       >
                         <PhoneCall className="h-3.5 w-3.5" />
                         Test call
@@ -734,19 +938,39 @@ export default function GuardMapPage() {
                       )}
 
                       {demoWalk && (
-                        <button
-                          type="button"
-                          className="ui-btn min-h-9 px-3.5 text-xs"
-                          onClick={() => {
-                            const target = matchedPoint ?? { lat: zone.lat, lng: zone.lng };
-                            const next = stepToward(position, target, 90);
-                            setPosition(next);
-                            setFocusPoint(next);
-                          }}
-                        >
-                          <Footprints className="h-3.5 w-3.5" />
-                          Walk closer
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="ui-btn min-h-9 px-3.5 text-xs"
+                            onClick={() => {
+                              const target = matchedPoint ?? { lat: zone.lat, lng: zone.lng };
+                              const next = stepToward(position, target, 90);
+                              setPosition(next);
+                              setFocusPoint(next);
+                            }}
+                          >
+                            <Footprints className="h-3.5 w-3.5" />
+                            Walk closer
+                          </button>
+                          {status !== 'breached' && (
+                            <button
+                              type="button"
+                              className="ui-btn min-h-9 px-3 text-xs"
+                              onClick={() => {
+                                const target = matchedPoint ?? { lat: zone.lat, lng: zone.lng };
+                                const next = stepToward(
+                                  position,
+                                  target,
+                                  Math.max(0, distanceMeters - Math.min(15, zone.radiusMeters - 5))
+                                );
+                                setPosition(next);
+                                setFocusPoint({ ...next, zoom: 17 });
+                              }}
+                            >
+                              Step inside
+                            </button>
+                          )}
+                        </>
                       )}
 
                       {!profile?.strictMode && (
@@ -914,8 +1138,47 @@ export default function GuardMapPage() {
             </div>
           )}
 
-          {(gpsStatus || banner) && (
+          {(retreatPromise || gpsStatus || banner) && (
             <div className="absolute inset-x-4 bottom-4 z-[500] flex flex-col gap-2">
+              {retreatPromise && (
+                <div className="crt-screen flex flex-wrap items-center justify-between gap-2 border-2 border-ink px-4 py-3 text-xs [box-shadow:var(--shadow-hardware)]">
+                  <div className="min-w-0 flex-1">
+                    <p className="pixel crt-amber m-0 text-[10px]">
+                      PROMISE CHECK · {retreatPromise.secondsLeft}s TO LEAVE {retreatPromise.zone.name.toUpperCase()}
+                    </p>
+                    <p className="mono m-0 mt-1 text-[11px]">
+                      Currently{' '}
+                      {formatDistance(Math.round(haversineMeters(position, retreatPromise.targetPoint)))}{' '}
+                      away · walk past {formatDistance(retreatPromise.unlockDistanceMeters)} or phone locks.
+                    </p>
+                  </div>
+                  {demoWalk && (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        className="border border-[var(--color-crt-border)] bg-black/50 px-2.5 py-1 text-[11px] font-bold text-[var(--color-crt-green)] hover:bg-black/80"
+                        onClick={() =>
+                          stepAwayFromTarget(
+                            retreatPromise.targetPoint,
+                            retreatPromise.unlockDistanceMeters
+                          )
+                        }
+                      >
+                        Step away (+80m)
+                      </button>
+                      <button
+                        type="button"
+                        className="border border-[var(--color-crt-border)] bg-black/50 px-2.5 py-1 text-[11px] font-bold text-[var(--color-amber)] hover:bg-black/80"
+                        onClick={() =>
+                          setRetreatPromise((prev) => (prev ? { ...prev, secondsLeft: 1 } : null))
+                        }
+                      >
+                        Stay inside (Lock)
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
               {banner && (
                 <div className="flex items-center justify-between gap-3 border-2 border-ink bg-tile px-4 py-2 text-xs font-semibold text-ink [box-shadow:var(--shadow-hardware)]">
                   <span>{banner}</span>
@@ -982,24 +1245,128 @@ export default function GuardMapPage() {
           voiceAccent={profile?.voiceAccent || 'yoruba'}
           voiceGender={profile?.voiceGender || 'female'}
           phoneStatusNote={activeModal.phoneStatusNote}
+          strikeLevel={activeModal.strikeLevel}
           onAnswered={() =>
             logInAppCall(
               activeModal.zone,
               activeModal.distanceMeters,
               activeModal.openingLine,
-              'answered'
+              'answered',
+              activeModal.strikeLevel
             )
           }
           onDeclined={() => {
-            void logInAppCall(
-              activeModal.zone,
-              activeModal.distanceMeters,
-              activeModal.openingLine,
-              'declined'
+            const snappedZone = activeModal.zone;
+            const snappedTarget = activeModal.targetPoint;
+            const snappedDist = Math.round(haversineMeters(position, snappedTarget));
+            const unlockAt = snappedZone.radiusMeters + 15;
+            const strike = activeModal.strikeLevel;
+            const opening = activeModal.openingLine;
+
+            void logInAppCall(snappedZone, snappedDist, opening, 'declined', strike).then(
+              (logId) => {
+                if (strike > 1 && snappedDist <= unlockAt) {
+                  void reportOutcome({
+                    outcome: 'relapse',
+                    zone: snappedZone,
+                    distanceMeters: snappedDist,
+                    logId,
+                    strikeLevel: strike
+                  }).then((alertRes) => {
+                    if (alertRes?.smsSent) {
+                      setBanner(
+                        `Strike ${strike} ignored — Relapse logged & buddy SMS sent.`
+                      );
+                    }
+                  });
+                }
+                if (snappedDist <= unlockAt) {
+                  setRetreatPromise(null);
+                  setLockdown({
+                    zone: snappedZone,
+                    targetPoint: snappedTarget,
+                    mode: 'ignored',
+                    logId,
+                    strikeLevel: strike,
+                    redialSecondsLeft: strike === 1 ? 15 : null,
+                    unlockDistanceMeters: unlockAt
+                  });
+                } else {
+                  setBanner(
+                    'Call ignored. Turn on Demo walk -> Step inside to test perimeter phone lockdown.'
+                  );
+                }
+              }
             );
+          }}
+          onHangup={(logId) => {
+            const snappedZone = activeModal.zone;
+            const snappedTarget = activeModal.targetPoint;
+            const snappedDist = Math.round(haversineMeters(position, snappedTarget));
+            const unlockAt = snappedZone.radiusMeters + 15;
+            const strike = activeModal.strikeLevel;
+            if (snappedDist <= unlockAt) {
+              if (strike > 1) {
+                setLockdown({
+                  zone: snappedZone,
+                  targetPoint: snappedTarget,
+                  mode: 'post_call_breach',
+                  logId,
+                  strikeLevel: strike,
+                  redialSecondsLeft: null,
+                  unlockDistanceMeters: unlockAt
+                });
+              } else {
+                setRetreatPromise({
+                  zone: snappedZone,
+                  targetPoint: snappedTarget,
+                  logId,
+                  strikeLevel: strike,
+                  secondsLeft: 20,
+                  unlockDistanceMeters: unlockAt
+                });
+              }
+            }
           }}
           onTranscriptUpdate={saveTranscript}
           onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {lockdown && !activeModal && (
+        <PerimeterLockdownOverlay
+          zone={lockdown.zone}
+          mode={lockdown.mode}
+          distanceMeters={Math.round(haversineMeters(position, lockdown.targetPoint))}
+          unlockDistanceMeters={lockdown.unlockDistanceMeters}
+          strikeLevel={lockdown.strikeLevel}
+          redialSecondsLeft={lockdown.redialSecondsLeft}
+          buddyLabel={profile?.buddyName || profile?.buddyPhone || undefined}
+          demoWalk={demoWalk}
+          onDemoStepAway={() =>
+            stepAwayFromTarget(lockdown.targetPoint, lockdown.unlockDistanceMeters)
+          }
+          onTriggerRedialNow={() =>
+            setLockdown((prev) => (prev ? { ...prev, redialSecondsLeft: 1 } : null))
+          }
+          onEmergencyBreak={async (excuse) => {
+            const dist = Math.round(haversineMeters(position, lockdown.targetPoint));
+            const res = await reportOutcome({
+              outcome: 'relapse',
+              zone: lockdown.zone,
+              distanceMeters: dist,
+              logId: lockdown.logId,
+              strikeLevel: lockdown.strikeLevel,
+              note: `Lock broken: ${excuse}`
+            });
+            setLockdown(null);
+            setRetreatPromise(null);
+            setBanner(
+              res?.smsSent
+                ? `Lock broken · Relapse logged & buddy SMS sent to ${profile?.buddyName || profile?.buddyPhone}.`
+                : 'Lock broken · Relapse logged to Caught Log and Clean Streak reset to 0.'
+            );
+          }}
         />
       )}
     </div>

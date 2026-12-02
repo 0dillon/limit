@@ -2,6 +2,7 @@ import {
   DEFAULT_OPENING_TEMPLATE,
   type BannedZone,
   type CallLogEntry,
+  type CallOutcome,
   type MatchedPlace,
   type TranscriptTurn,
   type UserProfile
@@ -19,6 +20,13 @@ export type ProfileRow = {
   warning_buffer_meters: number | null;
   strict_mode: boolean | null;
   onboarding_completed: boolean | null;
+  buddy_name?: string | null;
+  buddy_phone?: string | null;
+  alert_buddy_on_relapse?: boolean | null;
+  avg_spend_naira?: number | null;
+  clean_escapes?: number | null;
+  relapses?: number | null;
+  current_streak?: number | null;
 };
 
 export type ZoneRow = {
@@ -50,6 +58,9 @@ export type CallLogRow = {
   transcript: unknown;
   excuse: string | null;
   note: string | null;
+  outcome?: CallOutcome | null;
+  strike_level?: number | null;
+  buddy_alerted?: boolean | null;
   created_at: string;
 };
 
@@ -65,7 +76,14 @@ export function mapProfile(row: ProfileRow): UserProfile {
     cooldownMinutes: row.cooldown_minutes ?? 5,
     warningBufferMeters: row.warning_buffer_meters ?? 150,
     strictMode: Boolean(row.strict_mode),
-    onboardingCompleted: Boolean(row.onboarding_completed)
+    onboardingCompleted: Boolean(row.onboarding_completed),
+    buddyName: row.buddy_name || '',
+    buddyPhone: row.buddy_phone || '',
+    alertBuddyOnRelapse: row.alert_buddy_on_relapse ?? true,
+    avgSpendNaira: row.avg_spend_naira ?? 3500,
+    cleanEscapes: row.clean_escapes ?? 0,
+    relapses: row.relapses ?? 0,
+    currentStreak: row.current_streak ?? 0
   };
 }
 
@@ -116,6 +134,9 @@ export function mapCallLog(row: CallLogRow): CallLogEntry {
     distanceMeters: row.distance_meters,
     channel: row.channel,
     status: row.status,
+    outcome: row.outcome || 'pending',
+    strikeLevel: row.strike_level ?? 1,
+    buddyAlerted: Boolean(row.buddy_alerted),
     openingLine: row.opening_line,
     providerCallId: row.provider_call_id || undefined,
     transcript,

@@ -39,6 +39,8 @@ export async function POST(request: NextRequest) {
     transcript?: unknown[];
     excuse?: string;
     note?: string;
+    outcome?: 'pending' | 'walked_away' | 'ignored' | 'relapse' | 'buddy_alerted';
+    strike_level?: number;
   };
 
   const { data, error } = await supabase
@@ -50,6 +52,8 @@ export async function POST(request: NextRequest) {
       distance_meters: Math.max(0, Math.round(Number(body.distance_meters || 0))),
       channel: body.channel || 'browser',
       status: body.status || 'answered',
+      outcome: body.outcome || (body.status === 'declined' ? 'ignored' : 'pending'),
+      strike_level: Math.max(1, Math.min(5, Math.round(Number(body.strike_level || 1)))),
       opening_line: String(body.opening_line || '').slice(0, 400),
       provider_call_id: body.provider_call_id || null,
       transcript: Array.isArray(body.transcript) ? body.transcript : [],
@@ -73,6 +77,8 @@ export async function PATCH(request: NextRequest) {
   const body = (await request.json()) as {
     id?: string;
     status?: string;
+    outcome?: string;
+    buddy_alerted?: boolean;
     transcript?: unknown[];
     excuse?: string;
     note?: string;
@@ -81,6 +87,8 @@ export async function PATCH(request: NextRequest) {
 
   const update: Record<string, unknown> = {};
   if (typeof body.status === 'string') update.status = body.status;
+  if (typeof body.outcome === 'string') update.outcome = body.outcome;
+  if (typeof body.buddy_alerted === 'boolean') update.buddy_alerted = body.buddy_alerted;
   if (Array.isArray(body.transcript)) update.transcript = body.transcript;
   if (typeof body.excuse === 'string') update.excuse = body.excuse.slice(0, 300);
   if (typeof body.note === 'string') update.note = body.note.slice(0, 300);

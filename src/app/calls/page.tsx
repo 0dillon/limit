@@ -7,30 +7,42 @@ import CountUp from '@/components/CountUp';
 import FadeContent from '@/components/FadeContent';
 import RetroWindowHeader from '@/components/RetroWindowHeader';
 import { formatDistance } from '@/lib/geo';
-import { mapCallLog, type CallLogRow } from '@/lib/mappers';
-import type { CallLogEntry } from '@/types/location';
+import { mapCallLog, mapProfile, type CallLogRow, type ProfileRow } from '@/lib/mappers';
+import type { CallLogEntry, CallOutcome, UserProfile } from '@/types/location';
+
+function outcomeBadge(outcome: CallOutcome, strikeLevel: number): { label: string; tone: string } {
+  if (outcome === 'walked_away') return { label: 'Walked away', tone: 'retro-tag-ok' };
+  if (outcome === 'buddy_alerted') return { label: 'Buddy alerted', tone: 'retro-tag-danger' };
+  if (outcome === 'relapse') return { label: 'Relapse', tone: 'retro-tag-danger' };
+  if (outcome === 'ignored') return { label: `Ignored · Strike ${strikeLevel}`, tone: 'retro-tag-amber' };
+  return { label: strikeLevel > 1 ? `Strike ${strikeLevel}` : 'Logged', tone: '' };
+}
 
 export default function CaughtLogPage() {
   const [logs, setLogs] = useState<CallLogEntry[]>([]);
-  const [activeRulesCount, setActiveRulesCount] = useState(0);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    Promise.all([fetch('/api/calls/log'), fetch('/api/zones')])
-      .then(async ([logsRes, zonesRes]) => {
+    Promise.all([fetch('/api/calls/log'), fetch('/api/profile')])
+      .then(async ([logsRes, profRes]) => {
         if (logsRes.ok) {
           const data = (await logsRes.json()) as { logs: CallLogRow[] };
           setLogs(data.logs.map(mapCallLog));
         }
-        if (zonesRes.ok) {
-          const zData = (await zonesRes.json()) as { zones: Array<{ active: boolean }> };
-          setActiveRulesCount(zData.zones.filter((z) => z.active).length);
+        if (profRes.ok) {
+          const pData = (await profRes.json()) as { profile: ProfileRow };
+          setProfile(mapProfile(pData.profile));
         }
       })
       .finally(() => setLoading(false));
   }, []);
 
-  const answeredCount = logs.filter((l) => l.status === 'answered' || l.status === 'completed').length;
+  const escapes = profile?.cleanEscapes ?? logs.filter((l) => l.outcome === 'walked_away').length;
+  const relapses =
+    profile?.relapses ??
+    logs.filter((l) => l.outcome === 'relapse' || l.outcome === 'buddy_alerted').length;
+  const savedTotal = escapes * (profile?.avgSpendNaira ?? 3500);
 
   return (
     <div className="min-h-dvh text-ink">
@@ -56,26 +68,33 @@ export default function CaughtLogPage() {
         </div>
 
         <section className="retro-panel mb-7">
-          <RetroWindowHeader title="Overview" />
-          <div className="grid grid-cols-3 divide-x-2 divide-ink bg-tray p-3 gap-3">
+          <RetroWindowHeader title="Accountability Scorecard" />
+          <div className="grid grid-cols-2 gap-3 bg-tray p-3 sm:grid-cols-4">
             <div className="crt-screen border-2 border-ink p-4">
-              <span className="pixel crt-muted block text-[11px]">Times caught</span>
-              <strong className="pixel crt-amber mt-2 block text-3xl font-bold">
-                <CountUp to={logs.length} mode="roll" duration={0.8} trigger="load" />
+              <span className="pixel crt-muted block text-[10px]">Clean escapes</span>
+              <strong className="pixel crt-green mt-2 block text-2xl font-bold">
+                <CountUp to={escapes} mode="roll" duration={0.8} trigger="load" />
               </strong>
             </div>
 
             <div className="crt-screen border-2 border-ink p-4">
-              <span className="pixel crt-muted block text-[11px]">Calls answered</span>
-              <strong className="pixel crt-green mt-2 block text-3xl font-bold">
-                <CountUp to={answeredCount} mode="roll" duration={0.8} trigger="load" />
+              <span className="pixel crt-muted block text-[10px]">Current streak</span>
+              <strong className="pixel crt-amber mt-2 block text-2xl font-bold">
+                <CountUp to={profile?.currentStreak ?? 0} mode="roll" duration={0.8} trigger="load" />
               </strong>
             </div>
 
             <div className="crt-screen border-2 border-ink p-4">
-              <span className="pixel crt-muted block text-[11px]">Active rules</span>
-              <strong className="pixel crt-amber mt-2 block text-3xl font-bold">
-                <CountUp to={activeRulesCount} mode="roll" duration={0.8} trigger="load" />
+              <span className="pixel crt-muted block text-[10px]">Relapses</span>
+              <strong className="pixel mt-2 block text-2xl font-bold text-[var(--color-danger)]">
+                <CountUp to={relapses} mode="roll" duration={0.8} trigger="load" />
+              </strong>
+            </div>
+
+            <div className="crt-screen border-2 border-ink p-4">
+              <span className="pixel crt-muted block text-[10px]">Est. saved (₦)</span>
+              <strong className="pixel crt-amber mt-2 block text-2xl font-bold">
+                <CountUp to={savedTotal} mode="roll" duration={0.8} trigger="load" />
               </strong>
             </div>
           </div>
@@ -113,12 +132,24 @@ export default function CaughtLogPage() {
 
                 <div className="flex flex-col gap-3.5 p-5">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-dashed border-ink pb-3">
-                    <h2 className="m-0 text-base font-bold text-ink">{entry.zoneName}</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="m-0 text-base font-bold text-ink">{entry.zoneName}</h2>
+                      {(() => {
+                        const badge = outcomeBadge(entry.outcome, entry.strikeLevel);
+                        return <span className={`retro-tag ${badge.tone}`}>{badge.label}</span>;
+                      })()}
+                    </div>
                     <p className="mono m-0 text-xs font-medium text-muted">
                       {new Date(entry.timestamp).toLocaleString()} · {formatDistance(entry.distanceMeters)} away ·{' '}
                       {entry.channel === 'browser' ? 'In-app call' : 'Phone call'}
                     </p>
                   </div>
+
+                  {entry.note && (
+                    <div className="retro-well px-4 py-2 text-xs font-semibold text-ink">
+                      {entry.note}
+                    </div>
+                  )}
 
                   {entry.excuse && (
                     <div className="retro-well px-4 py-2.5 text-xs font-medium text-ink">

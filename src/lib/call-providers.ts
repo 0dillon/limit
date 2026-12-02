@@ -276,3 +276,47 @@ export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ pro
 
   return { providerCallId: data.sid };
 }
+
+/**
+ * Sends a Twilio SMS alert to an accountability buddy when a user relapses or ignores escalation.
+ */
+export async function sendBuddyAlertSms(
+  toNumber: string,
+  messageBody: string
+): Promise<{ sent: boolean; messageSid?: string; error?: string }> {
+  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+  const token = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+  const from = (process.env.TWILIO_PHONE_NUMBER || '').trim();
+  if (!sid || !token || !from || !isE164(toNumber)) {
+    return { sent: false, error: 'Twilio SMS not configured or buddy number missing.' };
+  }
+
+  const form = new URLSearchParams();
+  form.set('To', toNumber.trim());
+  form.set('From', from);
+  form.set('Body', messageBody.slice(0, 480));
+
+  try {
+    const auth = Buffer.from(`${sid}:${token}`).toString('base64');
+    const res = await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${auth}`,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: form.toString(),
+        signal: AbortSignal.timeout(10_000),
+        cache: 'no-store'
+      }
+    );
+    const json = (await res.json()) as { sid?: string; message?: string };
+    if (!res.ok || !json.sid) {
+      return { sent: false, error: json.message || `Twilio SMS failed (${res.status})` };
+    }
+    return { sent: true, messageSid: json.sid };
+  } catch (err) {
+    return { sent: false, error: err instanceof Error ? err.message : 'SMS request failed' };
+  }
+}

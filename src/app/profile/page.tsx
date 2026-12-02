@@ -35,6 +35,10 @@ export default function ProfilePage() {
   const [cooldownMinutes, setCooldownMinutes] = useState(5);
   const [warningBufferMeters, setWarningBufferMeters] = useState(150);
   const [strictMode, setStrictMode] = useState(false);
+  const [buddyName, setBuddyName] = useState('');
+  const [buddyPhone, setBuddyPhone] = useState('');
+  const [alertBuddyOnRelapse, setAlertBuddyOnRelapse] = useState(true);
+  const [avgSpendNaira, setAvgSpendNaira] = useState(3500);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -67,6 +71,10 @@ export default function ProfilePage() {
             setCooldownMinutes(mapped.cooldownMinutes);
             setWarningBufferMeters(mapped.warningBufferMeters);
             setStrictMode(mapped.strictMode);
+            setBuddyName(mapped.buddyName);
+            setBuddyPhone(mapped.buddyPhone);
+            setAlertBuddyOnRelapse(mapped.alertBuddyOnRelapse);
+            setAvgSpendNaira(mapped.avgSpendNaira);
           }
           if (cfg) {
             setCanDialPhone(Boolean(cfg.vapi || cfg.bimpe || cfg.twilio));
@@ -92,7 +100,11 @@ export default function ProfilePage() {
           opening_template: openingTemplate,
           cooldown_minutes: cooldownMinutes,
           warning_buffer_meters: warningBufferMeters,
-          strict_mode: strictMode
+          strict_mode: strictMode,
+          buddy_name: buddyName,
+          buddy_phone: buddyPhone,
+          alert_buddy_on_relapse: alertBuddyOnRelapse,
+          avg_spend_naira: avgSpendNaira
         })
       });
       const data = (await res.json()) as { profile?: ProfileRow; error?: string };
@@ -406,6 +418,115 @@ export default function ProfilePage() {
                       <span
                         className={`pixel px-2 py-1 font-bold ${
                           strictMode ? 'bg-[var(--rb-accent)] text-[var(--rb-accent-fg)]' : 'text-[var(--color-crt-muted)]'
+                        }`}
+                      >
+                        ON
+                      </span>
+                    </span>
+                  </div>
+                </label>
+              </div>
+            </section>
+
+            <section className="retro-panel">
+              <RetroWindowHeader title="Accountability Buddy & Savings" />
+              <div className="flex flex-col gap-4 p-6">
+                {profile && (
+                  <div className="crt-screen grid grid-cols-3 gap-2 border-2 border-ink p-3 text-center">
+                    <div>
+                      <span className="pixel crt-muted block text-[10px]">Streak</span>
+                      <strong className="pixel crt-amber mt-1 block text-lg">
+                        {profile.currentStreak}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="pixel crt-muted block text-[10px]">Escapes</span>
+                      <strong className="pixel crt-green mt-1 block text-lg">
+                        {profile.cleanEscapes}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="pixel crt-muted block text-[10px]">Relapses</span>
+                      <strong className="pixel mt-1 block text-lg text-[var(--color-danger)]">
+                        {profile.relapses}
+                      </strong>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-ink" htmlFor="prof-buddy-name">
+                      Buddy name (friend / partner)
+                    </label>
+                    <input
+                      id="prof-buddy-name"
+                      className="ui-input"
+                      value={buddyName}
+                      onChange={(e) => setBuddyName(e.target.value)}
+                      placeholder="e.g. Tunde"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-ink" htmlFor="prof-buddy-phone">
+                      Buddy phone (SMS alert on relapse)
+                    </label>
+                    <input
+                      id="prof-buddy-phone"
+                      className="ui-input mono"
+                      value={buddyPhone}
+                      onChange={(e) => setBuddyPhone(e.target.value)}
+                      placeholder="+2348012345678"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-ink" htmlFor="prof-spend">
+                    Average spend avoided per escape (₦)
+                  </label>
+                  <input
+                    id="prof-spend"
+                    type="number"
+                    min={0}
+                    max={1000000}
+                    step={500}
+                    className="ui-input mono"
+                    value={avgSpendNaira}
+                    onChange={(e) => setAvgSpendNaira(Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+
+                <label className="retro-well flex cursor-pointer items-center justify-between gap-4 p-4">
+                  <div>
+                    <strong className="block text-sm font-bold text-ink">Text Buddy on Relapse</strong>
+                    <span className="text-xs font-medium text-muted">
+                      Sends an SMS alert if you ignore Strike 2 or break a perimeter lockdown.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={alertBuddyOnRelapse}
+                      onChange={(e) => setAlertBuddyOnRelapse(e.target.checked)}
+                      className="sr-only"
+                    />
+                    <span
+                      className="inline-flex border-2 border-ink bg-ink text-[11px]"
+                      aria-hidden="true"
+                    >
+                      <span
+                        className={`pixel px-2 py-1 font-bold ${
+                          !alertBuddyOnRelapse ? 'bg-tile text-ink' : 'text-[var(--color-crt-muted)]'
+                        }`}
+                      >
+                        OFF
+                      </span>
+                      <span
+                        className={`pixel px-2 py-1 font-bold ${
+                          alertBuddyOnRelapse
+                            ? 'bg-[var(--rb-accent)] text-[var(--rb-accent-fg)]'
+                            : 'text-[var(--color-crt-muted)]'
                         }`}
                       >
                         ON

@@ -16,6 +16,13 @@ create table if not exists public.profiles (
   warning_buffer_meters integer not null default 150 check (warning_buffer_meters >= 0 and warning_buffer_meters <= 2000),
   strict_mode boolean not null default false,
   onboarding_completed boolean not null default false,
+  buddy_name text not null default '',
+  buddy_phone text not null default '',
+  alert_buddy_on_relapse boolean not null default true,
+  avg_spend_naira integer not null default 3500,
+  clean_escapes integer not null default 0,
+  relapses integer not null default 0,
+  current_streak integer not null default 0,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -122,6 +129,9 @@ create table if not exists public.call_logs (
   transcript jsonb not null default '[]'::jsonb,
   excuse text,
   note text,
+  outcome text not null default 'pending' check (outcome in ('pending', 'walked_away', 'ignored', 'relapse', 'buddy_alerted')),
+  strike_level integer not null default 1,
+  buddy_alerted boolean not null default false,
   created_at timestamptz not null default now()
 );
 
