@@ -125,9 +125,13 @@ export async function POST(request: NextRequest) {
     const msg = error instanceof Error ? error.message : '';
     const detail = /unverified|verified recipient|21219|573002/i.test(msg)
       ? 'Verify your phone number in Twilio Verified Caller IDs first. Continuing in-app call.'
-      : /From.+invalid|21212|21606/i.test(msg)
-        ? 'Your TWILIO_PHONE_NUMBER is not active on this account. Continuing in-app call.'
-        : 'Could not reach your phone just now. Continuing in-app call.';
+      : /international|geo|permission|21215/i.test(msg)
+        ? 'Enable Nigeria (+234) Voice Geo-Permissions in Twilio Console. Continuing in-app call.'
+        : /From.+invalid|21212|21606/i.test(msg)
+          ? 'Your TWILIO_PHONE_NUMBER is not active on this account. Continuing in-app call.'
+          : msg
+            ? `${msg.slice(0, 140)}. Continuing in-app call.`
+            : 'Could not reach your phone just now. Continuing in-app call.';
     return Response.json({ error: detail }, { status: 502 });
   }
 }

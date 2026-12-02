@@ -1,6 +1,7 @@
 import 'server-only';
 import { buildLimitSystemPrompt } from '@/lib/prompt';
 import { saveCallContext } from '@/lib/call-context-store';
+import { ipv4HttpsRequest } from '@/lib/ipv4-fetch';
 import { generateSaharaWav } from '@/lib/sahara';
 import { signTwilioToken } from '@/lib/twilio-sign';
 
@@ -208,6 +209,48 @@ export async function placeBimpeCall(input: OutboundCallRequest): Promise<{ prov
   return { providerCallId: result.call_id };
 }
 
+async function twilioApiRequest<T>(
+  path: string,
+  sid: string,
+  token: string,
+  options: { method?: 'GET' | 'POST'; form?: URLSearchParams; timeoutMs?: number } = {}
+): Promise<{ status: number; json: T }> {
+  const auth = Buffer.from(`${sid}:${token}`).toString('base64');
+  const headers: Record<string, string> = { Authorization: `Basic ${auth}` };
+  let body: string | undefined;
+  if (options.form) {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    body = options.form.toString();
+  }
+
+  let res: { status: number; body: Buffer } | null = null;
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      res = await ipv4HttpsRequest(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}${path}`,
+        {
+          method: options.method ?? 'GET',
+          headers,
+          body,
+          timeoutMs: options.timeoutMs ?? 12_000
+        }
+      );
+      if (res.status < 500) break;
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
+  }
+
+  if (!res) {
+    throw lastErr instanceof Error ? lastErr : new Error('Twilio API unreachable');
+  }
+
+  const parsed = JSON.parse(res.body.toString('utf8')) as T;
+  return { status: res.status, json: parsed };
+}
+
 export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ providerCallId: string }> {
   const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
   const token = (process.env.TWILIO_AUTH_TOKEN || '').trim();
@@ -255,40 +298,17 @@ export async function placeTwilioCall(input: OutboundCallRequest): Promise<{ pro
     form.set('Url', `https://twimlets.com/message?Message=${encodeURIComponent(spoken)}`);
   }
 
-  const auth = Buffer.from(`${sid}:${token}`).toString('base64');
-  let response: Response | null = null;
-  let lastNetworkErr: unknown = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      response = await fetch(
-        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Basic ${auth}`,
-            'Content-Type': 'application/x-www-form-urlencoded'
-          },
-          body: form.toString(),
-          signal: AbortSignal.timeout(12_000),
-          cache: 'no-store'
-        }
-      );
-      if (response.status < 500) break;
-    } catch (err) {
-      lastNetworkErr = err;
-    }
-    if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
-  }
+  const { status, json: data } = await twilioApiRequest<{
+    sid?: string;
+    code?: number;
+    message?: string;
+  }>('/Calls.json', sid, token, { method: 'POST', form, timeoutMs: 12_000 });
 
-  if (!response) {
-    throw lastNetworkErr instanceof Error
-      ? lastNetworkErr
-      : new Error('Twilio API unreachable');
-  }
-
-  const data = (await response.json()) as { sid?: string; message?: string };
-  if (!response.ok || !data.sid) {
-    throw new Error(`Twilio call failed (${response.status}): ${data.message || 'Unknown error'}`);
+  if (status < 200 || status >= 300 || !data.sid) {
+    const codePart = data.code ? ` code ${data.code}` : '';
+    throw new Error(
+      `Twilio call failed (${status}${codePart}): ${data.message || 'Unknown error'}`
+    );
   }
 
   return { providerCallId: data.sid };
@@ -304,23 +324,15 @@ export async function getTwilioCallStatus(callSid: string): Promise<{
   if (!sid || !token) {
     throw new Error('Twilio credentials missing');
   }
-  const auth = Buffer.from(`${sid}:${token}`).toString('base64');
-  const res = await fetch(
-    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(callSid)}.json`,
-    {
-      headers: { Authorization: `Basic ${auth}` },
-      signal: AbortSignal.timeout(6000),
-      cache: 'no-store'
-    }
-  );
-  const data = (await res.json()) as {
+  const { status, json: data } = await twilioApiRequest<{
     status?: string;
     duration?: string;
     forwarded_from?: string | null;
     message?: string;
-  };
-  if (!res.ok) {
-    throw new Error(data.message || `Status fetch failed (${res.status})`);
+  }>(`/Calls/${encodeURIComponent(callSid)}.json`, sid, token, { timeoutMs: 6000 });
+
+  if (status < 200 || status >= 300) {
+    throw new Error(data.message || `Status fetch failed (${status})`);
   }
   return {
     status: data.status || 'unknown',
@@ -349,23 +361,14 @@ export async function sendBuddyAlertSms(
   form.set('Body', messageBody.slice(0, 480));
 
   try {
-    const auth = Buffer.from(`${sid}:${token}`).toString('base64');
-    const res = await fetch(
-      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${auth}`,
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: form.toString(),
-        signal: AbortSignal.timeout(10_000),
-        cache: 'no-store'
-      }
+    const { status, json } = await twilioApiRequest<{ sid?: string; message?: string }>(
+      '/Messages.json',
+      sid,
+      token,
+      { method: 'POST', form, timeoutMs: 10_000 }
     );
-    const json = (await res.json()) as { sid?: string; message?: string };
-    if (!res.ok || !json.sid) {
-      return { sent: false, error: json.message || `Twilio SMS failed (${res.status})` };
+    if (status < 200 || status >= 300 || !json.sid) {
+      return { sent: false, error: json.message || `Twilio SMS failed (${status})` };
     }
     return { sent: true, messageSid: json.sid };
   } catch (err) {

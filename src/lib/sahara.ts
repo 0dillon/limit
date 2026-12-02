@@ -1,4 +1,5 @@
 import 'server-only';
+import { ipv4HttpsRequest } from '@/lib/ipv4-fetch';
 
 const SAHARA_TTS_URL = 'https://infer.voice.intron.io/tts/v1/generate';
 const GENERATE_TIMEOUT_MS = 12_000;
@@ -13,7 +14,7 @@ export type SaharaOptions = {
 };
 
 async function synthesizeOnce(key: string, text: string, accent: string, gender: string): Promise<Buffer> {
-  const generated = await fetch(SAHARA_TTS_URL, {
+  const generated = await ipv4HttpsRequest(SAHARA_TTS_URL, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${key}`,
@@ -26,15 +27,14 @@ async function synthesizeOnce(key: string, text: string, accent: string, gender:
       voice_gender: gender,
       output_audio_format: 'wav'
     }),
-    signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
-    cache: 'no-store'
+    timeoutMs: GENERATE_TIMEOUT_MS
   });
 
-  if (!generated.ok) {
+  if (generated.status < 200 || generated.status >= 300) {
     throw new Error(`Sahara TTS failed (${generated.status})`);
   }
 
-  const payload = (await generated.json()) as { data?: { audio_path?: string } };
+  const payload = JSON.parse(generated.body.toString('utf8')) as { data?: { audio_path?: string } };
   const rawPath = payload.data?.audio_path;
   if (!rawPath) throw new Error('Sahara did not return an audio path');
 
@@ -44,13 +44,15 @@ async function synthesizeOnce(key: string, text: string, accent: string, gender:
   }
   url.protocol = 'https:';
 
-  const audio = await fetch(url, {
-    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
-    cache: 'no-store'
+  const audio = await ipv4HttpsRequest(url.toString(), {
+    method: 'GET',
+    timeoutMs: DOWNLOAD_TIMEOUT_MS
   });
-  if (!audio.ok) throw new Error('Sahara audio download failed');
+  if (audio.status < 200 || audio.status >= 300) {
+    throw new Error(`Sahara audio download failed (${audio.status})`);
+  }
 
-  return Buffer.from(await audio.arrayBuffer());
+  return audio.body;
 }
 
 const ACCENT_MAP: Record<string, string> = {
